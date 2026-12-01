@@ -2,7 +2,7 @@
 author: riccardo-cardin
 category: guide
 difficulty: beginner
-excerpt: ""
+excerpt: "Build a JSON API with Eezo, the Scala 3 web framework: from a case class to five derived CRUD routes, custom endpoints, Problem Details errors, and the built-in application configuration"
 publishedDate: 2026-11-16
 updatedDate: 2026-11-16
 tags: [scala-3, eezo]
@@ -11,7 +11,7 @@ title: "Eezo API Derivation"
 
 ## Introduction
 
-As we introduced in [Introducing Eezo: Next-gen Scala Web Framework](https://rockthejvm.com/articles/introducing-eezo), Eezo is a modern web framework for Scala 3 that aims to simplify web development by leveraging the latest features of the language. In the previous article, we covered how to set up an Eezo project and how to build a working web application backed by Postgres. However, not all the applications deserve a UI. Most of backend services only need an API to interact with clients or other services. In this article, we will explore how Eezo can help us build APIs efficiently. As a bonus, we'll also introduce how to manage an application configuration, using Eezo's built-in configuration management system.
+As we introduced in [Introducing Eezo: Next-gen Scala Web Framework](https://rockthejvm.com/articles/introducing-eezo), Eezo is a modern web framework for Scala 3 that aims to simplify web development by leveraging the latest features of the language. In the previous article, we covered how to set up an Eezo project and how to build a working web application backed by Postgres. However, not all the applications deserve a UI. Most of backend services only need an API to interact with clients or other services. **In this article, we will explore how Eezo can help us build APIs efficiently.** As a bonus, we'll also introduce how to manage an application configuration, using Eezo's built-in configuration management system.
 
 ## Setting Up Eezo
 
@@ -37,7 +37,7 @@ The configuration module is already included in Eezo, so we don't need to add an
 
 ## Deriving APIs
 
-The mantra of Eezo is that the model is the central piece of our application. In other words, we define our domain models first, and then we expose them through APIs. So, first, let's define a simple domain model for a `Book` inside the `models` package:
+**The mantra of Eezo is that the model is the central piece of our application.** In other words, we define our domain models first, and then we expose them through APIs. So, first, let's define a simple domain model for a `Book` inside the `models` package:
 
 
 
@@ -78,7 +78,7 @@ We can press `s` and accept the suggested changes to synchronize the database sc
 
 ![Schema Ok](./images/schema-ok.png)
 
-Now that we have synchronized our database schema with the defined schema, we can proceed to implement the APIs for managing `Book` entities. First let's focus on creating a simple CRUD API for `Book`. Eezo derives CRUD APIs from a model by just deriving the `Api` type class:
+Now that we have synchronized our database schema with the defined schema, we can proceed to implement the APIs for managing `Book` entities. First let's focus on creating a simple CRUD API for `Book`. **Eezo derives CRUD APIs from a model by just deriving the `Api` type class:**
 
 
 ```scala
@@ -151,7 +151,7 @@ Content-Length: 87
 
 Everything is working as expected. The first API call successfully created a new book, and the subsequent GET request retrieved the list of books, confirming that the book was stored in the database.
 
-Eezo chooses to have also an opinionted way to represent errors in the API responses. In fact, it implements the standard [RFC 9457](https://www.rfc-editor.org/info/rfc9457/), called "Problem Details". We can try to insert a book with missing required fields to see how the error is represented:
+Eezo chooses to have also an opinionted way to represent errors in the API responses. **In fact, it implements the standard [RFC 9457](https://www.rfc-editor.org/info/rfc9457/), called "Problem Details".** We can try to insert a book with missing required fields to see how the error is represented:
 
 ```bash
 curl -i -X POST http://localhost:8080/api/books \
@@ -182,3 +182,454 @@ We can notice two things from this response. First, the response content type is
 Can we create create also custom API endpoints, not just the automatically derived CRUD routes? The answer is yes. Eezo allows us to define custom routes alongside the derived ones, giving us full control over the API surface.
 
 ## Custom API Endpoints in Eezo
+
+In Eezo, the custom routes are called handwritten routes, since we write them by hand and Eezo doesn't derive them. As we saw in the previous article, Eezo automatically picks up everything defined under the `app` directory, using the file system to define the routes. The same convention also works for the APIs.
+
+Let's say we want to know how many books we have in the database. First, we can see what happens if we call an endpoint that doesn't exist yet:
+
+```bash
+curl -i http://localhost:8080/api/books/count
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 400 Bad Request
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:21:48 GMT
+Content-Type: application/problem+json
+Content-Length: 167
+
+{
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "path parameter 'id' cannot be read from 'count'",
+  "instance": "/api/books/count"
+}
+```
+
+As we can see, the derived route GET `/api/books/:id` received the request and tried to read `count` as the id of a book. So, we need to define a dedicated route for it.
+
+**The directories under `app` are the segments of the path, and the name of the file is the last segment.** A file name that is not one of the reserved ones (`Index`, `Create`, `Show`, and so on) will mount a GET endpoint, using the lowercased name of the file. So, let's create the file `src/main/scala/app/api/books/Count.scala`:
+
+```scala
+package app.api.books
+
+import io.eezo.db.*
+import io.eezo.db.Scopes.read
+import io.eezo.http.{Response, api}
+import io.eezo.json.upickle.given
+import models.Book
+
+case class Count(books: Long)
+
+object Count {
+
+  def count(request: api.Request): Response =
+    Response.Ok(Count(read(Table[Book].query.count())))
+}
+```
+
+Eezo requires the package to be the same as the directory, and the object to have the same name of the file. It will call the function with the same name of the file, with a lowercase first letter, `count` in our case. As we did for the model, we imported the necessary given instances, allowing the `Response.Ok` function to serialize the `Count` payload as JSON.
+
+Before calling the new endpoint, let's insert some more books using the POST endpoint `/api/books`. For example:
+
+```bash
+curl -i -X POST http://localhost:8080/api/books \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Dune Messiah","author":"Frank Herbert"}'
+```
+
+In the same way, we insert also "Children of Dune" by the same author and "Foundation" by Isaac Asimov. So, we can call the new endpoint:
+
+```bash
+curl -i http://localhost:8080/api/books/count
+```
+
+Eezo will respond with a 200 HTTP response, containing the number of the books in the database:
+
+```text
+HTTP/1.1 200 OK
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:21:58 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 11
+
+{"books":4}
+```
+
+Everything is working as expected. The derived route GET `/api/books/:id` didn't receive the request, since Eezo puts the handwritten routes before the derived ones in the route table.
+
+As you can see in the code, the `count` function takes an `api.Request`. **A handwritten route is an API route when its handler takes an `io.eezo.http.api.Request`.** The full set of rules is in the [Write a handwritten route](https://eezo.io/docs/how-to/write-a-handwritten-route) guide and in the [Routing conventions](https://eezo.io/docs/reference/routing) reference.
+
+Now that we have our first custom endpoint, we can proceed to implement the search of the books by author, in the file `src/main/scala/app/api/books/Search.scala`:
+
+```scala
+package app.api.books
+
+import io.eezo.db.*
+import io.eezo.db.Scopes.read
+import io.eezo.http.{Response, api}
+import io.eezo.json.upickle.given
+import models.Book
+
+object Search {
+
+  def search(request: api.Request): Response = {
+    val author = request.queryParam("author").getOrElse("")
+    val books  = read(Table[Book].where(_.author === author).orderBy(_.title.asc).list())
+    Response.Ok(books)
+  }
+}
+```
+
+The name of the author arrives as a query parameter. The `queryParam` function returns it as an `Option[String]`, and the `where` function allows us to build a typed query on the `author` column. If we look at our TUI, we will see that it's complaining again with the following error:
+
+```text
+14 |    Response.Ok(books)
+   |                      ^
+   |No given instance of type upickle.default.ReadWriter[List[models.Book]] was found.
+...
+```
+
+The error comes from upickle, and it is not so descriptive as the Eezo errors. It tells us that there is no `ReadWriter` instance for a list of books.
+
+In fact, the given instances we imported can build the `Serde` of a single case class, and this is the reason why the `Book` model worked with the derived routes. For a `List` of books, Eezo asks upickle for a `ReadWriter` of the whole type, and upickle needs a `ReadWriter` also for `Book`. We can provide it by adding a given instance of the upickle `ReadWriter` type class to the companion object of the `Book` model:
+
+```scala
+import upickle.default.{ReadWriter, macroRW}
+
+case class Book(id: Id[Book], title: String, author: String) derives Table, Api
+
+object Book {
+  given ReadWriter[Book] = macroRW
+}
+```
+
+We don't need to add any additional dependencies, since upickle is provided by the `eezo-upickle` module. The `macroRW` function builds the instance for us, and the `derives` clause of the model doesn't change. Adding the given instance fixes the compilation error. So, we can finally search the books by Frank Herbert. For example:
+
+```bash
+curl -i 'http://localhost:8080/api/books/search?author=Frank%20Herbert'
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 200 OK
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:04 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 279
+
+[{"id":"89034345-b2bf-4e5c-b4b5-fed646c6e6d5","title":"Children of Dune","author":"Frank Herbert"},{"id":"9d798074-c572-4694-8706-f10e3cbe273a","title":"Dune","author":"Frank Herbert"},{"id":"fb6f1ca4-e4cd-4196-ab20-73f297c8c66c","title":"Dune Messiah","author":"Frank Herbert"}]
+```
+
+The endpoint returns the three books by Frank Herbert, ordered by title. If we forget the `author` parameter, Eezo will respond with a 200 HTTP response and an empty list, giving no useful information to the client. In this case, a 400 status is more appropriate.
+
+**Eezo provides a dedicated set of HTTP failures, such as `BadRequest` and `NotFound`, that a handler can throw to return an error.** We can add `BadRequest` to the imports from `io.eezo.http`, and change the way we read the parameter:
+
+```scala
+    val author = request
+      .queryParam("author")
+      .getOrElse(throw BadRequest("the query parameter 'author' is required"))
+```
+
+Let's call the endpoint without the parameter:
+
+```bash
+curl -i http://localhost:8080/api/books/search
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 400 Bad Request
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:07 GMT
+Content-Type: application/problem+json
+Content-Length: 161
+
+{
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "the query parameter 'author' is required",
+  "instance": "/api/books/search"
+}
+```
+
+Eezo put our message in the `detail` field. We didn't define any status or any JSON in our code, since Eezo automatically represents the failure as a Problem Details response, as described in the [Refuse a request, recover from one, answer your own errors](https://eezo.io/docs/how-to/handle-failures) guide.
+
+A query parameter is always a string. However, Eezo allows us to read the path parameters using the type we need. We want to use one to retrieve the other books written by the author of a given book.
+
+If the book doesn't exist, we want to return an error with a message that describes the problem. The `NotFound` failure provided by Eezo always has the same fixed message, `no route matches` followed by the path. So, first, let's define a dedicated exception in the file `src/main/scala/models/BookNotFound.scala`:
+
+```scala
+package models
+
+import io.eezo.core.Id
+
+case class BookNotFound(id: Id[Book], path: String)
+    extends RuntimeException(s"there is no book with id ${id.show}")
+```
+
+Once we have defined the exception, we can implement the new endpoint in the file `src/main/scala/app/api/books/_id/Related.scala`:
+
+```scala
+package app.api.books._id
+
+import io.eezo.core.Id
+import io.eezo.db.*
+import io.eezo.db.Scopes.read
+import io.eezo.http.{Response, api}
+import io.eezo.json.upickle.given
+import models.{Book, BookNotFound}
+
+object Related {
+
+  def related(request: api.Request): Response = {
+    val id   = request.param[Id[Book]]("id")
+    val book = read(Table[Book].findById(id)).getOrElse(throw BookNotFound(id, request.path))
+    val related = read(
+      Table[Book].where(_.author === book.author).where(_.id <> id).orderBy(_.title.asc).list()
+    )
+    Response.Ok(related)
+  }
+}
+```
+
+As we saw in the previous article, a directory named `_id` provides the `:id` parameter to the routes inside it. The `param` function reads the parameter, converting it to the type we ask for, `Id[Book]` in our case. We retrieve the book using the `findById` function, and we throw our exception if the book doesn't exist. Let's try the endpoint using the id of "Dune":
+
+```bash
+curl -i http://localhost:8080/api/books/9d798074-c572-4694-8706-f10e3cbe273a/related
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 200 OK
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:10 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 193
+
+[{"id":"89034345-b2bf-4e5c-b4b5-fed646c6e6d5","title":"Children of Dune","author":"Frank Herbert"},{"id":"fb6f1ca4-e4cd-4196-ab20-73f297c8c66c","title":"Dune Messiah","author":"Frank Herbert"}]
+```
+
+Eezo returned the other two books by Frank Herbert. What happens if we use an id that doesn't correspond to any book? Let's try:
+
+```bash
+curl -i http://localhost:8080/api/books/00000000-0000-0000-0000-000000000000/related
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 500 Server Error
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:17 GMT
+Content-Type: application/problem+json
+Content-Length: 230
+
+{
+  "type": "about:blank",
+  "title": "Internal Server Error",
+  "status": 500,
+  "detail": "there is no book with id 00000000-0000-0000-0000-000000000000",
+  "instance": "/api/books/00000000-0000-0000-0000-000000000000/related"
+}
+```
+
+Eezo doesn't know our exception, so it returns a 500 error and it writes the stack trace of the exception to the application log. **To map our own exceptions to a Problem Details response, we need to override the `problems` function in the `Main` object:**
+
+```scala
+import io.eezo.EezoApp
+import io.eezo.db.Schema
+import io.eezo.generated.Routes
+import io.eezo.http.Problem
+import io.eezo.http.RouteTable
+import models.Book
+import models.BookNotFound
+
+
+object AppSchema extends Schema {
+  val books = table[Book]
+}
+
+object Main extends EezoApp {
+  override def schema: Schema     = AppSchema
+  override def routes: RouteTable = Routes.table()
+
+  override def problems: PartialFunction[Throwable, Problem] = {
+    case error: BookNotFound => Problem(404, error.getMessage, error.path)
+  }
+}
+```
+
+The `problems` function is a partial function from an exception to a `Problem`, built from the status, the detail, and the instance. The function doesn't receive the request, and this is the reason why our exception contains also the path. If we repeat the previous request, the response will look something like this:
+
+```text
+HTTP/1.1 404 Not Found
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:21 GMT
+Content-Type: application/problem+json
+Content-Length: 218
+
+{
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "there is no book with id 00000000-0000-0000-0000-000000000000",
+  "instance": "/api/books/00000000-0000-0000-0000-000000000000/related"
+}
+```
+
+Everything is working as expected. Eezo used our mapping, so the status is now 404, and the `detail` field still contains the message of our exception. If we look at the `routes` tab of the TUI, we can see all the routes of our application:
+
+![Routes tab showing the handwritten and the derived routes](./images/custom-routes.png)
+
+As we can see, our three custom endpoints are marked as `handwritten` and they come first, followed by the welcome page and by the five derived routes of the `Book` model. If we need to change also one of the derived routes, we can replace it with a handwritten one, following the guide on how to [take over a derived route](https://eezo.io/docs/how-to/take-over-a-derived-route).
+
+Now that we have our custom endpoints in place, we can notice that the search returns all the books it finds, without any limit. We can proceed with the last step: managing the application configuration.
+
+## Managing the Application Configuration
+
+Every application has some values that should not be written in the code. As we said, the configuration module is already included in Eezo. However, a new Eezo project doesn't have any configuration file, so we need to add the necessary pieces by ourselves.
+
+Let's say we want to limit the number of books returned by the search. **In Eezo, the configuration of the application is a case class that derives the `Config` type class.** We define it in the file `src/main/scala/bookshelf/BookshelfConfig.scala`:
+
+```scala
+package bookshelf
+
+import io.eezo.config.Config
+
+final case class BookshelfConfig(searchLimit: Int = 10) derives Config
+```
+
+We can read the configuration in the search endpoint using `Config[BookshelfConfig].current`, passing the limit to the query:
+
+```scala
+package app.api.books
+
+import bookshelf.BookshelfConfig
+import io.eezo.config.Config
+import io.eezo.db.*
+import io.eezo.db.Scopes.read
+import io.eezo.http.{BadRequest, Response, api}
+import io.eezo.json.upickle.given
+import models.Book
+
+object Search {
+
+  def search(request: api.Request): Response = {
+    val author = request
+      .queryParam("author")
+      .getOrElse(throw BadRequest("the query parameter 'author' is required"))
+    val limit = Config[BookshelfConfig].current.searchLimit
+    val books = read(
+      Table[Book].where(_.author === author).orderBy(_.title.asc).limit(limit).list()
+    )
+    Response.Ok(books)
+  }
+}
+```
+
+The code compiles, and the application starts. If we repeat the search of the books by Frank Herbert, Eezo will respond with a 500 error:
+
+```text
+HTTP/1.1 500 Server Error
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:27 GMT
+Content-Type: application/problem+json
+Content-Length: 398
+
+{
+  "type": "about:blank",
+  "title": "Internal Server Error",
+  "status": 500,
+  "detail": "Config[BookshelfConfig].current was asked for before a BookshelfConfig was installed. Boot installs the one it reads from application.conf when the build names the class with eezoConfigClass; a suite wraps its call in Config[BookshelfConfig].installed(value) { ... }.",
+  "instance": "/api/books/search"
+}
+```
+
+Again, the error is very descriptive. It tells us that the configuration was not installed, and it guides us on how to fix the issue. We need two things: the `eezoConfigClass` setting in the build, and the `application.conf` file. First, let's add the setting to the `build.sbt` file:
+
+```scala
+eezoConfigClass := Some("bookshelf.BookshelfConfig")
+```
+
+Second, we create the file `src/main/resources/application.conf`, providing a value for the limit:
+
+```text
+# The maximum number of books that a search returns.
+searchLimit = 2
+```
+
+**Once we have declared a configuration class in the build, Eezo will read the file at boot, before serving any request.** After restarting the `eezo dev` command, we can repeat the search:
+
+```bash
+curl -i 'http://localhost:8080/api/books/search?author=Frank%20Herbert'
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 200 OK
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:42 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 185
+
+[{"id":"89034345-b2bf-4e5c-b4b5-fed646c6e6d5","title":"Children of Dune","author":"Frank Herbert"},{"id":"9d798074-c572-4694-8706-f10e3cbe273a","title":"Dune","author":"Frank Herbert"}]
+```
+
+The search returns only two books now, confirming that the value was read from the file. Eezo also checks the type of the values. For example, we can try to write a value that is not a number:
+
+```text
+searchLimit = two
+```
+
+Now that the build declares a configuration class, the TUI has also a new `config` tab. Once we have saved the file, the tab becomes red and opens by itself:
+
+![Config tab showing the wrong value](./images/config-error.png)
+
+As we can see, the application did not start. The header of the TUI shows `exited 1` in place of the URL, and the `config` tab tells us that `searchLimit is not a number`.
+
+The last step is to change a value without touching the file, for example in production. **In Eezo, we need to declare explicitly the name of the environment variable inside the configuration file, using the `${?VAR}` substitution.** We put back the right value, adding a second line for the same key:
+
+```text
+# The maximum number of books that a search returns.
+searchLimit = 2
+searchLimit = ${?BOOKSHELF_SEARCH_LIMIT}
+```
+
+When the variable is not set, Eezo will use the value written in the line before. The `config` tab of the TUI lists the environment variables declared in the file:
+
+![Config tab showing the environment variable](./images/config.png)
+
+The tab shows that the `BOOKSHELF_SEARCH_LIMIT` variable is bound to the `searchLimit` field, and at the moment it is `unset`. We need to stop the application and start it again with a value for the variable:
+
+```bash
+BOOKSHELF_SEARCH_LIMIT=1 eezo dev
+```
+
+If we repeat the same search, the response will look something like this:
+
+```text
+HTTP/1.1 200 OK
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:22:54 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 99
+
+[{"id":"89034345-b2bf-4e5c-b4b5-fed646c6e6d5","title":"Children of Dune","author":"Frank Herbert"}]
+```
+
+The search returns only one book, confirming that the value of the variable replaced the value defined in the file. The settings of the framework itself, such as the `EEZO_DB_URL` variable of the database connection, are not part of this file, and the `EEZO_` prefix is reserved for them. You can find all the available options in the [Configure the application](https://eezo.io/docs/how-to/configure-the-application) guide and in the [Configuration](https://eezo.io/docs/reference/configuration) reference.
+
+## Conclusion
+
+**In conclusion, we saw how Eezo derives a JSON API directly from a model, by just adding the `Api` type class to its `derives` clause.** When the derived routes are not enough, we can add our custom endpoints by putting a file in the right folder. In both cases, Eezo represents the errors as Problem Details responses. As a bonus, we also introduced the configuration module, allowing us to define typed values and to override them using the environment variables.
+
+If you try Eezo in one of your projects, please let us know how it goes. You can find more details about every feature we saw in the [documentation site](https://eezo.io/docs), and the sources are available on [GitHub](https://github.com/Eezo-framework/eezo).
