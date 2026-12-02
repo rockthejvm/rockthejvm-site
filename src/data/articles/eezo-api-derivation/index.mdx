@@ -185,7 +185,27 @@ Can we create create also custom API endpoints, not just the automatically deriv
 
 In Eezo, the custom routes are called handwritten routes, since we write them by hand and Eezo doesn't derive them. As we saw in the previous article, Eezo automatically picks up everything defined under the `app` directory, using the file system to define the routes. The same convention also works for the APIs.
 
-Let's say we want to know how many books we have in the database. First, we can see what happens if we call an endpoint that doesn't exist yet:
+Let's say we want to know how many books we have in the database. First, we can see what happens if we call a route that doesn't exist at all:
+
+```bash
+curl -i http://localhost:8080/api/authors
+```
+
+The response will look something like this:
+
+```text
+HTTP/1.1 404 Not Found
+Server: Jetty(12.1.11)
+Date: Tue, 01 Dec 2026 08:21:44 GMT
+Content-Type: text/html; charset=utf-8
+Content-Length: 1012
+
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>404 Not Found</title></head><body><h1>404 Not Found</h1><p>no route matches /api/authors</p><p><small>/api/authors</small></p><script>(function () {
+...
+})();</script></body></html>
+```
+
+As we can see, no route matches the path, so Eezo responds with a 404 status. This time, the body is an HTML page and not a Problem Details JSON (we cut the reload script that Eezo adds to the page during the development). However, the path of our future endpoint is under `/api/books`, and there the things are different. Let's try:
 
 ```bash
 curl -i http://localhost:8080/api/books/count
@@ -295,7 +315,9 @@ The name of the author arrives as a query parameter. The `queryParam` function r
 
 The error comes from upickle, and it is not so descriptive as the Eezo errors. It tells us that there is no `ReadWriter` instance for a list of books.
 
-In fact, the given instances we imported can build the `Serde` of a single case class, and this is the reason why the `Book` model worked with the derived routes. For a `List` of books, Eezo asks upickle for a `ReadWriter` of the whole type, and upickle needs a `ReadWriter` also for `Book`. We can provide it by adding a given instance of the upickle `ReadWriter` type class to the companion object of the `Book` model:
+However, the derived GET `/api/books` route returns a list of books too, and it didn't need any `ReadWriter`. In fact, the given instances we imported can build the `Serde` of a single case class, and the derived route uses it to serialize the books one by one, writing the brackets and the commas of the JSON array by itself.
+
+In our custom endpoint, instead, we pass the whole list to the `Response.Ok` function. So, Eezo asks upickle for a `ReadWriter` of the `List[Book]` type, and upickle needs a `ReadWriter` also for `Book`. We can provide it by adding a given instance of the upickle `ReadWriter` type class to the companion object of the `Book` model:
 
 ```scala
 import upickle.default.{ReadWriter, macroRW}
