@@ -241,7 +241,7 @@ default void onTimeout() {
 }
 ```
 
-The `TimeoutException` here is the nested `StructuredTaskScope.TimeoutException` we met in the previous article. We'll return to this point later, when we talk about timeouts.
+The `TimeoutException` here has type `StructuredTaskScope.TimeoutException`, and we already met it in the previous article. We'll return to this point later, when we talk about timeouts.
 
 What JDK 26 didn't change is the way a scope reports a failure. The `join()` method still wrapped any exception thrown by the `result()` method of the joiner in the unchecked `StructuredTaskScope.FailedException`, as in JDK 25. That is exactly the part the Java architects rewrote in JDK 27. Let's see how.
 
@@ -281,7 +281,7 @@ class FindGitHubUserService implements FindGitHubUserUseCase {
 
 The data structures, the ports, and the `GitHubRepository` class are the same as in the previous article, so we'll omit them to focus on the changes introduced in JDK 27. The above code compiles and runs on JDK 26.
 
-Before moving to JDK 27, we need to organize our code. The `Main.java` file contains all the examples of the previous article, and on JDK 27 many of them break at the same time. So, we'll migrate one class at a time. For now, we keep in the file only the data structures, the `FindUserByIdPort` and `FindRepositoriesByUserIdPort` ports, the first version of the `GitHubRepository` class (the one with only the `findUser()` and the `findRepositories()` methods), the above use case with its service, and the `main` method that calls the service for the user with `UserId(1L)`. We comment all the other classes, and we'll bring them back one at a time. We also delete the import of the `StructuredTaskScope.FailedException` type. It'll be clear in a moment why we did it. Now, let's compile the file on JDK 27:
+Now, let's compile the file on JDK 27:
 
 ```text
 in/rcard/sc/Main.java:104: error: unreported exception ExecutionException; must be caught or declared to be thrown
@@ -305,7 +305,7 @@ If you remember, in JDK 25 the interface was generic on two type variables, `T` 
 R join() throws R_X, InterruptedException;
 ```
 
-So, the exception thrown by a scope is now part of its type, and the compiler knows it. In our example, we opened the scope with the `open()` method without parameters, which in JDK 27 is defined as follows:
+In our example, we opened the scope with the `open()` method without parameters, which in JDK 27 is defined through a dedicated static method as follows:
 
 ```java
 // JDK 27 Code Snippet
@@ -314,30 +314,9 @@ static <T> StructuredTaskScope<T, Void, ExecutionException> open() {
 }
 ```
 
-The default joiner is still the one we get from the `Joiner.awaitAllSuccessfulOrThrow()` method, and the `R` type variable is still bound to `Void`. The new information is the third type argument, `ExecutionException`. Since we declared the `scope` variable with `var`, we don't see its type. However, there is a trick to make the compiler print it. We assign the scope and the result of the `join()` method to an `int` variable:
+The default joiner is still the one we get from the `Joiner.awaitAllSuccessfulOrThrow()` method, and the `R` type variable is still bound to `Void`. The new information is the third type argument, `ExecutionException`. Since we declared the `scope` variable with `var`, we don't see its type.
 
-```java
-try (var scope = StructuredTaskScope.open()) {
-  // Deliberate type errors: javac prints the inferred static types
-  int probeScope = scope;
-  int probeJoin = scope.join();
-  return null;
-}
-```
-
-Obviously, the code doesn't compile, but the errors are what we were looking for:
-
-```text
-in/rcard/sc/Main.java:102: error: incompatible types: StructuredTaskScope<Object,Void,ExecutionException> cannot be converted to int
-        int probeScope = scope;
-                         ^
-in/rcard/sc/Main.java:103: error: incompatible types: Void cannot be converted to int
-        int probeJoin = scope.join();
-                                  ^
-2 errors
-```
-
-As we can see, the type of our scope is `StructuredTaskScope<Object, Void, ExecutionException>`. If you remember, the `java.util.concurrent.ExecutionException` is the checked exception we had to handle in the first article of the series, when we called the `throwIfFailed()` method on the old `ShutdownOnFailure` scope. In JDK 25, the Java architects replaced it with the unchecked `StructuredTaskScope.FailedException`. **In JDK 27, the `FailedException` type doesn't exist anymore, and the `ExecutionException` is back**. That's why we deleted the import of the old type. The `ExecutionException` is the counterpart of the `FailedException` we used in the previous article, with one important difference: It's a checked exception, so the compiler forces us to deal with it.
+As we can see, the type of our scope is `StructuredTaskScope<Object, Void, ExecutionException>`. If you remember, the `java.util.concurrent.ExecutionException` is the checked exception we had to handle in the first article of the series, when we called the `throwIfFailed()` method on the old `ShutdownOnFailure` scope. In JDK 25, the Java architects replaced it with the unchecked `StructuredTaskScope.FailedException`. **In JDK 27, the `FailedException` type doesn't exist anymore, and the `ExecutionException` is back**. The `ExecutionException` is the counterpart of the `FailedException` we used in the previous article, with one important difference: It's a checked exception, so the compiler forces us to handle it explicitly.
 
 The fix is straightforward. We add the exception to the signature of the use case:
 
@@ -407,7 +386,7 @@ Caused by: java.lang.RuntimeException: Error finding user with id 'UserId[value=
 	at java.base/java.lang.VirtualThread.run(VirtualThread.java:470)
 ```
 
-As expected, the `join()` method throws an `ExecutionException`, which wraps the original exception thrown by the failing subtask. The above stack trace is exciting if we compare it with the one of the previous article. In JDK 25, the first frame of the trace was the `StructuredTaskScopeImpl.join` method. Now, the first frames belong to the `Joiners$AwaitSuccessful.result` method (there are two of them because one is a bridge method generated by the compiler), and the `join()` method comes after. It means that the exception is not created by the scope anymore. The implementation of the `join()` method confirms it:
+As expected, the `join()` method throws an `ExecutionException`, which wraps the original exception thrown by the failing subtask. Moreover, the above stack trace  tells us something interesting about how the exception is propagated. In JDK 25, the first frame of the trace was the `StructuredTaskScopeImpl.join` method. Now, the first frames belong to the `Joiners$AwaitSuccessful.result` method (there are two of them because one is a bridge method generated by the compiler), and the `join()` method comes after. It means that the exception is not created by the scope anymore. The implementation of the `join()` method confirms it:
 
 ```java
 // JDK 27 Code Snippet
@@ -442,6 +421,8 @@ public R join() throws R_X, InterruptedException {
 ```
 
 If you compare this implementation with the one we saw in the appendix of the previous article, you can see that the `try`/`catch` block wrapping the call to the `result()` method into a `FailedException` is gone. **In JDK 27, the `join()` method doesn't wrap anything. The joiner is responsible for creating the exception, and the scope lets it pass as it is**. We'll return to the `timeout()` method later.
+
+**The new JDK 27 internal code separates concerns in a cleaner way**: the scope is responsible for managing the lifecycle of the subtasks, while the joiner is responsible for producing the result or handling timeouts and exceptions.
 
 The log doesn't contain the message telling us the repositories were found, so the other subtask didn't complete. To be sure that it was cancelled, we can add a log to the `findRepositories` method when the thread is interrupted:
 
@@ -495,7 +476,7 @@ If we run the `main` method again, we'll see the following output:
 
 The logs show exactly what we expected: about 0.5 seconds after the start, the subtask finding the user fails, and at the same moment the thread `virtual-33`, which is retrieving the repositories, is interrupted. The concurrency policy didn't change. Then, the original exception is available through the `getCause()` method of the `ExecutionException`.
 
-However, there is an issue we should be aware of. What if a scope is nested into another scope? Let's bring back the `FindGitHubUsersUseCase` interface and the `FindGitHubUsersService` class of the previous article. The service fetches a list of users concurrently on top of the `FindGitHubUserService`. We already fixed it for JDK 26, and now we add the `ExecutionException` to its signature and to the one of the interface:
+What if a scope is nested into another scope? Let's bring back the `FindGitHubUsersUseCase` interface and the `FindGitHubUsersService` class of the previous article. The service fetches a list of users concurrently on top of the `FindGitHubUserService`. We already fixed it for JDK 26, and now we add the `ExecutionException` to its signature and to the one of the interface:
 
 ```java
 @Override
@@ -508,7 +489,7 @@ public List<GitHubUser> findGitHubUsers(List<UserId> userIds)
 }
 ```
 
-The `GitHubRepository.findUser` method still throws its exception. Let's use the service in the `main` method to fetch the users with `UserId(1L)` and `UserId(2L)`, as we did in the previous article. Also the `main` method must declare the new exception:
+The `GitHubRepository.findUser` method still throws its exception from the last changes we did. Let's use the service in the `main` method to fetch the users with `UserId(1L)` and `UserId(2L)`, as we did in the previous article. Also the `main` method must declare the new exception:
 
 ```java
 void main() throws ExecutionException, InterruptedException {
@@ -550,7 +531,7 @@ Caused by: java.lang.RuntimeException: Error finding user with id 'UserId[value=
 
 As we can see, the two subtasks retrieving the repositories are interrupted. Then, we have an `ExecutionException` that wraps an `ExecutionException` that wraps the original `RuntimeException`. **Every level of nested scopes using the standard joiners adds its own `ExecutionException` wrapper**. The inner scope wraps the failure of the subtask, the inner `join()` method throws inside a subtask of the outer scope, and the outer joiner wraps again. By the way, the two users fail at the same time, so the id in the message can be 1 or 2, depending on which subtask fails first.
 
-It's a bit weird, but it's the price of a homogeneous approach. In the previous article, we said that with the removal of the `throwIfFailed()` method we lost the possibility to remap the exception thrown by the `join()` method. Now that a checked exception is added at every level, we need the remapping more than before. Fortunately, the Java architects thought about it, and JDK 27 gives the remapping back in a new form. Let's see how in the next section.
+In the previous article, we said that with the removal of the `throwIfFailed()` method we lost the possibility to remap the exception thrown by the `join()` method. Now that a checked exception is added at every level, we need it back. Fortunately, the Java architects thought about it, and JDK 27 gives the remapping back in a new form. Let's see how in the next section.
 
 ## Custom Exceptions: The New `Function` Overloads
 
