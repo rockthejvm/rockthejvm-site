@@ -12,9 +12,9 @@ tags: [java, loom, concurrency]
 
 The journey of structured concurrency in Java is not over yet. After the fundamentals we explored in [Project Loom: Structured Concurrency in Java](https://blog.rockthejvm.com/structured-concurrency-in-java/) and the big refactoring we described in [Project Loom: Structured Concurrency in JDK 25 - What's New](https://rockthejvm.com/articles/structured-concurrency-jdk-25), the API changed again. With [JEP 533: Structured Concurrency (Seventh Preview)](https://openjdk.org/jeps/533), structured concurrency reaches its seventh preview in JDK 27. This time, the Java architects changed how a scope reports failures and timeouts to its owner. So, the code we wrote for JDK 25 doesn't compile anymore.
 
-This article is an upgrade of the previous two. We'll take the examples of them, compile them on JDK 27, look at the compilation errors, and fix it one step at a time. If you're new to structured concurrency, I recommend reading the foundational article first to understand the core concepts.
+This article is an upgrade of the previous two. We'll take the examples of them, compile them on JDK 27, look at the compilation errors, and fix them one step at a time. If you're new to structured concurrency, I recommend reading the foundational article first to understand the core concepts.
 
-## Setting up the project for JDK 27
+## Setting Up the Project for JDK 27
 
 Since structured concurrency is still in preview in JDK 27, we need to enable preview features. Update your `pom.xml` to target JDK 27:
 
@@ -67,7 +67,7 @@ To print the logs in the same format we used in the previous articles, we add al
 </configuration>
 ```
 
-At the time of writing, JDK 27 is the latest release of Java. We'll use the Temurin build `27+35`. If you're interested in the `pom.xml` file, you can find it in the Appendix section at the end of this article. By the way, the early access build `28-ea+24` of JDK 28 compiles and runs the code of this article with no `--enable-preview` flag.
+At the time of writing, JDK 27 is the latest release of Java. We'll use the Temurin build `27+35`. If you're interested in the `pom.xml` file, you can find it in the Appendix section at the end of this article. There is also good news for the near future. With [JEP 543](https://openjdk.org/jeps/543), structured concurrency becomes a final feature in JDK 28. In fact, the early access build `28-ea+24` of JDK 28 compiles and runs the code of this article with no `--enable-preview` flag.
 
 As in the previous articles, we omit the `import` statements from the snippets. The new types we'll use live in the `java.util`, `java.util.concurrent`, and `java.util.function` packages, and we'll say it explicitly when a type is defined somewhere else.
 
@@ -486,7 +486,7 @@ class GitHubRepository implements FindUserByIdPort, FindRepositoriesByUserIdPort
 }
 ```
 
-The above code compiles and runs on JDK 26.
+Let's start again from a `Main.java` file that contains only the above code, without the classes we fixed in the previous section. The file compiles on JDK 26.
 
 Now, let's compile the file on JDK 27:
 
@@ -521,9 +521,13 @@ static <T> StructuredTaskScope<T, Void, ExecutionException> open() {
 }
 ```
 
-The default joiner is still the one we get from the `Joiner.awaitAllSuccessfulOrThrow()` method, and the `R` type variable is still bound to `Void`. The new information is the third type argument, `ExecutionException`. Since we declared the `scope` variable with `var`, we don't see its type.
+The default joiner is still the one we get from the `Joiner.awaitAllSuccessfulOrThrow()` method, and the `R` type variable is still bound to `Void`. The new information is the third type argument, `ExecutionException`. Since we declared the `scope` variable with `var`, we don't see its type. If we write it explicitly, the declaration becomes the following:
 
-As we can see, the type of our scope is `StructuredTaskScope<Object, Void, ExecutionException>`. If you remember, the `java.util.concurrent.ExecutionException` is the checked exception we had to handle in the first article of the series, when we called the `throwIfFailed()` method on the old `ShutdownOnFailure` scope. In JDK 25, the Java architects replaced it with the unchecked `StructuredTaskScope.FailedException`. **In JDK 27, the `FailedException` type doesn't exist anymore, and the `ExecutionException` is back**. The `ExecutionException` is the counterpart of the `FailedException` we used in the previous article, with one important difference: It's a checked exception, so the compiler forces us to handle it explicitly.
+```java
+try (StructuredTaskScope<Object, Void, ExecutionException> scope = StructuredTaskScope.open()) {
+```
+
+So, the type of our scope is `StructuredTaskScope<Object, Void, ExecutionException>`. If you remember, the `java.util.concurrent.ExecutionException` is the checked exception we had to handle in the first article of the series, when we called the `throwIfFailed()` method on the old `ShutdownOnFailure` scope. In JDK 25, the Java architects replaced it with the unchecked `StructuredTaskScope.FailedException`. **In JDK 27, the `FailedException` type doesn't exist anymore, and the `ExecutionException` is back**. The `ExecutionException` is the counterpart of the `FailedException` we used in the previous article, with one important difference: it's a checked exception, so the compiler forces us to handle it explicitly.
 
 The fix is straightforward. We add the exception to the signature of the use case:
 
@@ -593,7 +597,7 @@ Caused by: java.lang.RuntimeException: Error finding user with id 'UserId[value=
 	at java.base/java.lang.VirtualThread.run(VirtualThread.java:470)
 ```
 
-As expected, the `join()` method throws an `ExecutionException`, which wraps the original exception thrown by the failing subtask. Moreover, the above stack trace  tells us something interesting about how the exception is propagated. In JDK 25, the first frame of the trace was the `StructuredTaskScopeImpl.join` method. Now, the first frames belong to the `Joiners$AwaitSuccessful.result` method (there are two of them because one is a bridge method generated by the compiler), and the `join()` method comes after. It means that the exception is not created by the scope anymore. The implementation of the `join()` method confirms it:
+As expected, the `join()` method throws an `ExecutionException`, which wraps the original exception thrown by the failing subtask. Moreover, the above stack trace tells us something interesting about how the exception is propagated. In JDK 25, the first frame of the trace was the `StructuredTaskScopeImpl.join` method. Now, the first frames belong to the `Joiners$AwaitSuccessful.result` method (there are two of them because one is a bridge method generated by the compiler), and the `join()` method comes after. It means that the exception is not created by the scope anymore. The implementation of the `join()` method confirms it:
 
 ```java
 // JDK 27 Code Snippet
@@ -918,9 +922,134 @@ Caused by: java.lang.RuntimeException: Error finding user with id 'UserId[value=
 	... 2 more
 ```
 
-The function overload is available also for the `anySuccessfulOrThrow()` joiner, the one we used in the `GitHubCachedRepository` class to race the cache against GitHub. It works in the same way. Moreover, an unchecked `R_X` is useful when the method that opens the scope implements an interface, such as the `FindRepositoriesByUserIdPort` interface: The `ExecutionException` stays out of the signature of the method, and we don't have to add it to the interface.
+The function overload is available also for the `anySuccessfulOrThrow()` joiner, the one we used in the `GitHubCachedRepository` class to race the cache against GitHub. We left that class as we fixed it for JDK 26, so let's migrate it too. First, we bring back the first version of the `FindRepositoriesByUserIdCache` class of the previous article, the one the `GitHubCachedRepository` class uses:
 
-So, we fixed three out of four joiners. Unfortunately, the fourth joiner of the previous article, the one that never fails, had a worse destiny. Let's see what happened to it.
+```java
+class FindRepositoriesByUserIdCache implements FindRepositoriesByUserIdPort {
+
+  private final Map<UserId, List<Repository>> cache = new ConcurrentHashMap<>();
+
+  public FindRepositoriesByUserIdCache() {
+    cache.put(
+        new UserId(42L),
+        List.of(
+            new Repository(
+                "rockthejvm.github.io",
+                Visibility.PUBLIC,
+                URI.create("https://github.com/rockthejvm/rockthejvm.github.io"))));
+  }
+
+  @Override
+  public List<Repository> findRepositories(UserId userId) throws InterruptedException {
+    // Simulates access to a distributed cache (Redis?)
+    delay(Duration.ofMillis(100L));
+    final List<Repository> repositories = cache.get(userId);
+    if (repositories == null) {
+      LOGGER.info("No cached repositories found for user with id '{}'", userId);
+      throw new NoSuchElementException(
+          "No cached repositories found for user with id '%s'".formatted(userId));
+    }
+    return repositories;
+  }
+
+  public void addToCache(UserId userId, List<Repository> repositories)
+      throws InterruptedException {
+    // Simulates access to a distributed cache (Redis?)
+    delay(Duration.ofMillis(100L));
+    cache.put(userId, repositories);
+  }
+}
+```
+
+If you remember, the `findRepositories` method of the `GitHubCachedRepository` class declares the `FailedException` in its `throws` clause. On JDK 27, the type doesn't exist anymore. First, we remove its `import` statement, which doesn't compile. Then, the compiler complains about the signature:
+
+```text
+in/rcard/sc/Main.java:122: error: cannot find symbol
+        throws InterruptedException, FailedException {
+                                     ^
+  symbol:   class FailedException
+  location: class Main.GitHubCachedRepository
+1 error
+```
+
+So, we remove the exception also from the signature. Now, the compiler asks for the new exception:
+
+```text
+in/rcard/sc/Main.java:130: error: unreported exception ExecutionException; must be caught or declared to be thrown
+        return scope.join();
+                         ^
+1 error
+```
+
+This time, we don't want to add the `ExecutionException` to the signature. The method implements the `FindRepositoriesByUserIdPort` interface, so we would have to change the port and all its implementations. **An unchecked `R_X` keeps the exception out of the signature of the method, and we don't have to touch the interface**. Let's define an unchecked exception for the retrieval of the repositories:
+
+```java
+// An unchecked domain exception
+static class FindRepositoriesException extends RuntimeException {
+  FindRepositoriesException(UserId userId, Throwable cause) {
+    super("Cannot find the repositories of the user with id '%s'".formatted(userId), cause);
+  }
+}
+```
+
+Then, we give the joiner a function that creates it:
+
+```java
+class GitHubCachedRepository implements FindRepositoriesByUserIdPort {
+
+  private final FindRepositoriesByUserIdPort repository;
+  private final FindRepositoriesByUserIdCache cache;
+
+  GitHubCachedRepository(
+      FindRepositoriesByUserIdPort repository, FindRepositoriesByUserIdCache cache) {
+    this.repository = repository;
+    this.cache = cache;
+  }
+
+  @Override
+  public List<Repository> findRepositories(UserId userId) throws InterruptedException {
+    try (var scope =
+        StructuredTaskScope.open(
+            Joiner.<List<Repository>, FindRepositoriesException>anySuccessfulOrThrow(
+                cause -> new FindRepositoriesException(userId, cause)))) {
+      scope.fork(() -> cache.findRepositories(userId));
+      scope.fork(
+          () -> {
+            final List<Repository> repositories = repository.findRepositories(userId);
+            cache.addToCache(userId, repositories);
+            return repositories;
+          });
+      return scope.join();
+    }
+  }
+}
+```
+
+The method declares only the `InterruptedException`, as the port asks. Let's run the same `main` method of the previous article, which asks for the repositories of the user with `UserId(1L)`:
+
+```java
+void main() throws InterruptedException {
+  final GitHubRepository gitHubRepository = new GitHubRepository();
+  final FindRepositoriesByUserIdCache cache = new FindRepositoriesByUserIdCache();
+  final FindRepositoriesByUserIdPort gitHubCachedRepository =
+      new GitHubCachedRepository(gitHubRepository, cache);
+  final List<Repository> repositories = gitHubCachedRepository.findRepositories(new UserId(1L));
+  LOGGER.info("GitHub user's repositories: {}", repositories);
+}
+```
+
+The cache contains only the repositories of the user 42, so we should see the following output:
+
+```text
+15:45:13.731 [virtual-33] INFO  in.rcard.sc.Main - Finding repositories for user with id 'UserId[value=1]'
+15:45:13.833 [virtual-31] INFO  in.rcard.sc.Main - No cached repositories found for user with id 'UserId[value=1]'
+15:45:14.739 [virtual-33] INFO  in.rcard.sc.Main - Repositories found for user 'UserId[value=1]'
+15:45:14.852 [main] INFO  in.rcard.sc.Main - GitHub user's repositories: [Repository[name=raise4s, visibility=PUBLIC, uri=https://github.com/rcardin/raise4s], Repository[name=sus4s, visibility=PUBLIC, uri=https://github.com/rcardin/sus4s]]
+```
+
+As expected, the cache fails after about 0.1 seconds, and the joiner waits for the other subtask, which retrieves the repositories from GitHub. On the happy path, nothing changed from the previous article. If also the second subtask fails, the `join()` method throws our `FindRepositoriesException`, and its cause is the exception of the first subtask that failed.
+
+So, we fixed four out of the five joiners of the previous article: the `allUntil()` joiner in the stop at JDK 26, and the three joiners that can fail in the last two sections. Unfortunately, the fifth one, the joiner returned by the `Joiner.awaitAll()` method, had a worse destiny. Let's see what happened to it.
 
 ## Replacing `Joiner.awaitAll()`
 
@@ -1096,7 +1225,7 @@ class AwaitAll<T> implements Joiner<T, Void, RuntimeException> {
 }
 ```
 
-The joiner never fails, so we bound the `R_X` type variable to `RuntimeException`, as the `allUntil()` joiner does. We don't override the `onFork()` and `onComplete()` methods, so the scope is never cancelled by the joiner, and the two abstract methods return `null`. If we open the scope of the previous section with `StructuredTaskScope.open(new AwaitAll<>())`, the output doesn't change.
+The joiner never fails, so we bind the `R_X` type variable to `RuntimeException`, as the `allUntil()` joiner does. We don't override the `onFork()` and `onComplete()` methods, so the scope is never cancelled by the joiner, and the two abstract methods return `null`. If we open the scope of the previous section with `StructuredTaskScope.open(new AwaitAll<>())`, the output doesn't change.
 
 There is one difference from the old joiner, and it's in the `timeout()` method. In JDK 25, when the timeout of the scope expired, the `join()` method of a scope using the `awaitAll()` joiner threw a `StructuredTaskScope.TimeoutException`. Our `timeout()` method returns `null` instead, so the `join()` method returns normally also when the timeout expires. If we want the old behavior back, the `timeout()` method must throw an exception. We'll see how to do it in the next example.
 
@@ -1127,7 +1256,7 @@ in/rcard/sc/Main.java:278: error: wrong number of type arguments; required 3
                                            ^
 ```
 
-We need to choose the `R_X` of our joiner. Let's do it one step by step. The `result()` method rethrows the exception of the failed subtask as it is, and that exception is a `Throwable`. So, the most direct choice is to say the truth to the compiler:
+We need to choose the `R_X` of our joiner. Let's do it one step at a time. The `result()` method rethrows the exception of the failed subtask as it is, and that exception is a `Throwable`. So, the most direct choice is to say the truth to the compiler:
 
 ```java
 class FirstCompleted<T> implements Joiner<T, T, Throwable> {
@@ -1316,18 +1445,7 @@ class FirstCompleted<T, X extends Throwable> implements Joiner<T, T, X> {
 }
 ```
 
-The `onComplete()` method is the same as before. With this version, the caller decides the exception. Let's define an unchecked exception for our use case:
-
-```java
-// An unchecked domain exception
-static class FindRepositoriesException extends RuntimeException {
-  FindRepositoriesException(UserId userId, Throwable cause) {
-    super("Cannot find the repositories of the user with id '%s'".formatted(userId), cause);
-  }
-}
-```
-
-Then, we use it to rewrite the use case. Moreover, since our joiner now knows what to do when the timeout expires, we don't need the sleeping subtask anymore. We can use the timeout of the scope, which we set through the configuration function as we learned in the previous article:
+The `onComplete()` method is the same as before. With this version, the caller decides the exception. We already have an unchecked exception for the retrieval of the repositories, the `FindRepositoriesException` we defined for the `GitHubCachedRepository` class. Let's use it to rewrite the use case. Moreover, since our joiner now knows what to do when the timeout expires, we don't need the sleeping subtask anymore. We can use the timeout of the scope, which we set through the configuration function as we learned in the previous article:
 
 ```java
 List<Repository> findRepositories(UserId userId, Duration timeout)
@@ -1366,7 +1484,7 @@ We have just seen the first example of a joiner dealing with the timeout of its 
 
 ## Timeouts and Configuration in JDK 27
 
-The last example of the previous article (see [Project Loom: Structured Concurrency in JDK 25 - Configuring Structured Task Scopes in JDK 25](https://rockthejvm.com/articles/structured-concurrency-jdk-25#configuring-structured-task-scopes-in-jdk-25) for further details) used the configuration of the scope to set a timeout on the retrieval of the repositories of a user. Let's bring back its `FindRepositoriesByUserIdWithConfigTimeout` class. After the rename of the joiner made in JDK 26, the only change we need to do, again, for the JDK 27 is the `ExecutionException` in the signature:
+The last example of the previous article (see [Project Loom: Structured Concurrency in JDK 25 - Configuring Structured Task Scopes in JDK 25](https://rockthejvm.com/articles/structured-concurrency-jdk-25#configuring-structured-task-scopes-in-jdk-25) for further details) used the configuration of the scope to set a timeout on the retrieval of the repositories of a user. Let's bring back its `FindRepositoriesByUserIdWithConfigTimeout` class. After the rename of the joiner made in JDK 26, the only change we need to do, again, for JDK 27 is the `ExecutionException` in the signature:
 
 ```java
 class FindRepositoriesByUserIdWithConfigTimeout {
