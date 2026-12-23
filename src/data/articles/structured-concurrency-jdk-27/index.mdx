@@ -1432,7 +1432,7 @@ final class CancelledByTimeoutException extends RuntimeException {
 }
 ```
 
-Since both the failures and the timeouts arrive as an `ExecutionException`, we need to look at the cause to tell one from the other. We can do it using a `switch` with pattern matching. We replace the last two statements of the `main` method with the following code:
+Since both the failures and the timeouts arrive as an `R_X` exception, which is the `ExecutionException` in our example, we need to look at the cause to distinguish one from the other. We can do it using a `switch` with pattern matching. We replace the last two statements of the `main` method with the following code:
 
 ```java
 try {
@@ -1496,7 +1496,7 @@ public GitHubUser findGitHubUser(UserId userId)
 }
 ```
 
-The `GitHubRepository` class is back to the version that doesn't fail and logs the interruption. Finding the user takes 500 milliseconds and finding the repositories takes 1 second, so we expect the timeout to expire in the middle. We run the service for the user with `UserId(1L)` using the first `main` method of the article:
+The `GitHubRepository` class is back to the version that doesn't fail and logs the interruption. Finding the user takes 500 milliseconds and finding the repositories takes 1 second, so we expect the timeout to expire. We run the service for the user with `UserId(1L)` using the first `main` method of the article:
 
 ```java
 void main() throws ExecutionException, InterruptedException {
@@ -1707,20 +1707,11 @@ When we run the `main` method, we should see an output similar to the following:
 17:55:43.767 [main] INFO  in.rcard.sc.Main - Repositories found in time: [sus4s, raise4s, yaes]
 ```
 
-The above log is exciting. In the first call, the `sus4s` and `raise4s` repositories answer in time. After 600 milliseconds, the timeout expires, the `timeout()` method of our joiner is called in the `main` thread, and the `join()` method returns the two repositories we have, with no exception. The task for the `yaes` repository was cancelled, and the failure of the `kafkaesque` one was ignored. In the second call, the timeout never expires, so the `result()` method is called, and we get three repositories.
+As we can see from the above log, in the first call, the `sus4s` and `raise4s` repositories answer in time. After 600 milliseconds, the timeout expires, the `timeout()` method of our joiner is called in the `main` thread, and the `join()` method returns the two repositories we have, with no exception. The task for the `yaes` repository was cancelled, and the failure of the `kafkaesque` one was ignored. In the second call, the timeout never expires, so the `result()` method is called, and we get three repositories.
 
 By the way, the standard `allUntil()` joiner behaves in a similar way. When the timeout expires, the joiner doesn't throw. If we use the `Joiner.allUntil(_ -> false)` joiner in the same use case with the timeout of 600 milliseconds, the `join()` method returns the list of the four subtasks in the order we forked them, each one in the state it reached. So, `raise4s` and `sus4s` are in the `SUCCESS` state, `yaes` is `UNAVAILABLE` because the timeout cancelled it, and `kafkaesque` is `FAILED`.
 
-However, a partial result on timeout is not completely new. If you remember our quick stop at JDK 26, the `onTimeout()` method was a default method throwing a `StructuredTaskScope.TimeoutException`. If a joiner overrode it without throwing, the `join()` method went on and called the `result()` method. In fact, we can write the `CollectingJoiner` class for JDK 26 as a `Joiner<T, List<T>>`, with this method in place of the `timeout()` one:
-
-```java
-@Override
-public void onTimeout() {
-  LOGGER.info("Timeout expired, returning a partial result");
-}
-```
-
-On JDK 26, with the timeout of 600 milliseconds, this version returns the same `[sus4s, raise4s]` list. So, what is really new in JDK 27? The timeout case has now its own method, which is separated from the `result()` method and returns the value itself. Moreover, the method is abstract. In JDK 26, a joiner that forgot about timeouts silently inherited a default behavior. In JDK 27, we can't write a joiner without deciding what a timeout means for it, and, as the [documentation of the `Joiner` interface](https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/StructuredTaskScope.Joiner.html) recommends, we should clearly document the decision.
+What's really new in JDK 27 about timeouts in structured concurrency is that we can't write a joiner without deciding what a timeout means for it, and, as the [documentation of the `Joiner` interface](https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/StructuredTaskScope.Joiner.html) recommends, we should clearly document the decision.
 
 ## Conclusions
 
