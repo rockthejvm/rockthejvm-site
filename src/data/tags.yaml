@@ -1,4 +1,5 @@
 - id: abstract
+- id: ai
 - id: akka-http
 - id: akka
 - id: akka-streams

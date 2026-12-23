@@ -1,0 +1,1106 @@
+---
+author: riccardo-cardin
+category: guide
+difficulty: intermediate
+excerpt: "Build a CRAP score sensor in one Java file on top of JaCoCo, connect it to a coding agent, and measure what the agent does when the threshold, the tests, and the advice change"
+publishedDate: 2026-12-23
+repositoryUrl: https://github.com/rcardin/crap-analysis-for-coding-agents
+tags: [java, kotlin, testing, ai]
+title: "Your Coding Agent Writes CRAP: Measure It in Java and Kotlin"
+---
+
+## Introduction
+
+A few weeks ago, I prepared the [Agentic Software Engineering](https://github.com/rcardin/agent-eng-workshop) workshop. I asked a coding agent to add a late fee rule and a new command to a small Java CLI. The agent did the work, the result was right, and it said "done". The method it changed was a chain of `if` statements. Nothing in the repository asked the agent to check the quality of the code.
+
+Then I added a gate to the repository, a command that runs six checks. One of them computes the CRAP score, and the code that the agent wrote before fails it with a score of 9.0. I gave the agent the same task, and this time it wrote: "adding a fourth `if` to `handle` would have pushed it over the CRAP limit of 8". The agent was the same, and the task was the same. However, the code was different. The only thing I changed was the repository, which now had sensors.
+
+The CRAP score is not new: it was introduced in 2007 by Alberto Savoia and Bob Evans. It is a number that combines the complexity of a method and its test coverage. Coding agents make it useful again. In our experience, an agent writes code faster than we can read it. **The CRAP score is a deterministic and cheap signal that tells the agent where the code is risky, so the agent can correct itself.** We will see it happen in our experiments, even if less often than we expected.
+
+In our opinion, a low threshold is also a way to limit the technical debt that agents accumulate. To tell the truth, we cannot measure the debt. What we will measure is the complexity of the code that the agent writes.
+
+In this article, we will build a CRAP sensor in a single Java file, and we will connect it to a coding agent in three ways. Then, we will give the same task to an agent with and without the sensor. We will change the threshold and the tests first, and then the advice we give to the agent. Finally, we will move the sensor to a Kotlin project. Any agent can read the report of the sensor, and we will use [Claude Code](https://code.claude.com/docs/en/overview) as the example. The article is for JVM developers who already use a coding agent in their daily work.
+
+The companion repository is on [GitHub](https://github.com/rcardin/crap-analysis-for-coding-agents), with one tag for each step and one branch for each experiment. So, without further ado, let's get started.
+
+:::note
+To follow along, you need JDK 25, Maven, and `jq` for the `Stop` hook of the section "Connecting the Sensor to the Agent". We used OpenJDK 25.0.2, Maven 3.10.3, JaCoCo 0.8.16, Kotlin 2.5.0, and Claude Code 2.1.357.
+:::
+
+## What Is a Sensor?
+
+Let's go back to the workshop we met in the introduction. In the first run, the repository had an instruction file, but nothing checked the result. In the second run, the gate checked the code after the agent changed it.
+
+Birgitta Böckeler gives a name to these two things in [Harness engineering for coding agent users](https://martinfowler.com/articles/harness-engineering.html). The instruction file is a _guide_. Guides are feedforward controls, which "anticipate the agent's behaviour and aim to steer it before it acts". The gate is a _sensor_. Sensors are feedback controls, which "observe after the agent acts and help it self-correct".
+
+The same article separates the _computational_ controls, which are programs like tests and linters, from the _inferential_ ones, which use a model. A model is slower, more expensive, and it does not always give the same answer.
+
+So, where does the CRAP score sit? **The CRAP score is a computational sensor.** It is computed by a program after the agent changed the code, and the same code always gives the same score. The following diagram shows the loop we want to build:
+
+![The feedback loop between the coding agent, the Maven build with JaCoCo, and the CRAP sensor](./images/feedback-loop.svg)
+
+The agent changes the code and runs the `mvn verify` command. The build runs the tests with [JaCoCo](https://www.jacoco.org/jacoco/), a code coverage library for Java, which writes the `jacoco.xml` report. The sensor reads the report and sends a message and an exit code back to the agent. **If the exit code is not zero, the agent reads the message and tries again.**
+
+Before we build the loop, we need to understand the number behind it.
+
+## The CRAP Score
+
+Savoia introduced the metric in 2007, in the post [Pardon My French, But This Code Is C.R.A.P. (2)](https://web.archive.org/web/20071011201424/http://www.artima.com/weblogs/viewpost.jsp?thread=210575). At that time, the acronym stood for _Change Risk Analysis and Predictions_. Later, it was changed to _Change Risk Anti-Patterns_, the name we find in [This Code is CRAP](https://testing.googleblog.com/2011/02/this-code-is-crap.html), a post from 2011.
+
+The idea is that complexity and lack of tests, together, indicate code that is hard to maintain. Here is the formula for a method `m`, from the post [The Code C.R.A.P. Metric Hits the Fan](https://web.archive.org/web/20071012225302/http://www.artima.com:80/weblogs/viewpost.jsp?thread=215899):
+
+```text
+CRAP(m) = comp(m)^2 * (1 - cov(m)/100)^3 + comp(m)
+```
+
+The `cov(m)` term is the percentage of the method that automated tests cover. The `comp(m)` term is its cyclomatic complexity, which is the number of decisions in the method plus one. The first term of the formula is the penalty for the missing tests, and it is zero with full coverage.
+
+The same post gives a threshold: "After much debate, we decided to INITIALLY use a CRAP score of 30 as the threshold for crappiness."
+
+To tell the truth, there is one difference between the original metric and ours. For `cov(m)`, the authors use basis path coverage, which JaCoCo does not measure. JaCoCo gives us the coverage of the instructions and of the branches. **As a result, our numbers are an approximation of the original CRAP score.**
+
+Let's compute the formula for some values. Each row is a value of the complexity, and each column is a value of the coverage:
+
+| Complexity | 0%    | 25%  | 50%  | 75%  | 100% |
+| ---------- | ----- | ---- | ---- | ---- | ---- |
+| 5          | 30.0  | 15.5 | 8.1  | 5.4  | 5.0  |
+| 8          | 72.0  | 35.0 | 16.0 | 9.0  | 8.0  |
+| 14         | 210.0 | 96.7 | 38.5 | 17.1 | 14.0 |
+
+Let's read the table together. Without tests, a method with complexity 5 already scores 30.0. With full coverage, the CRAP score is equal to the complexity.
+
+**The CRAP score is never lower than the complexity, so tests alone cannot bring a method under a threshold that is lower than its complexity.** Let's take a threshold of 8. A method with complexity 8 passes only with full coverage, since at 75% its score is already 9.0. A method with complexity 14 scores 14.0 with perfect tests, so we can only make it simpler. In other words, the threshold is also the highest complexity that a method can have, even with full coverage.
+
+Now, we need a project with a method that deserves a bad score.
+
+## The Project: A Shipping Cost Calculator
+
+Our example is a small library that computes the cost of a shipment, with Maven and JUnit 5. Its starting point is the tag `step-0-project` of the repository. All the pricing rules live in the `calculate` method of the `ShippingCostCalculator` class:
+
+```java
+public long calculate(Shipment shipment) {
+    if (shipment.weightKg() <= 0) {
+        throw new IllegalArgumentException("The weight must be positive");
+    }
+    long cost;
+    if (shipment.zone() == Zone.DOMESTIC) {
+        cost = 500;
+        if (shipment.weightKg() > 10) {
+            cost += 300;
+        }
+    } else if (shipment.zone() == Zone.EU) {
+        cost = 1200;
+        if (shipment.weightKg() > 10) {
+            cost += 800;
+        }
+    } else {
+        cost = 2500;
+        if (shipment.weightKg() > 10) {
+            cost += 2000;
+        }
+    }
+    if (shipment.serviceLevel() == ServiceLevel.EXPRESS) {
+        if (shipment.zone() == Zone.DOMESTIC) {
+            cost += 400;
+        } else if (shipment.zone() == Zone.EU) {
+            cost += 900;
+        } else {
+            throw new UnsupportedOperationException(
+                    "Express is not available for international shipments");
+        }
+    }
+    if (shipment.fragile()) {
+        cost += 250;
+    }
+    if (shipment.customerType() == CustomerType.BUSINESS) {
+        cost -= cost / 10;
+    }
+    if (shipment.promotion() == Promotion.FREE_SHIPPING && shipment.zone() == Zone.DOMESTIC) {
+        cost = 0;
+    }
+    return cost;
+}
+```
+
+Let's read the rules in order. The base cost depends on the zone and on the weight. Then, we have the express service, the extra for a fragile shipment, the discount for a business customer, and the free shipping promotion. The `calculate` method is the typical code that grows one `if` at a time.
+
+If we run the `mvn test` command, the build is green, and it runs six tests. Four of them call the `calculate` method. Are four tests enough for a method like this? The build has nothing to say about it.
+
+### Adding JaCoCo
+
+To answer the question, we need the JaCoCo Maven plugin. First, we add the `<jacoco.version>0.8.16</jacoco.version>` line to the `<properties>` element of the `pom.xml` file. Then, we add a `<plugins>` element inside the `<build>` element, after the closing `</pluginManagement>` tag:
+
+```xml
+<plugins>
+    <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <version>${jacoco.version}</version>
+        <executions>
+            <execution>
+                <id>coverage-agent</id>
+                <goals>
+                    <goal>prepare-agent</goal>
+                </goals>
+            </execution>
+            <execution>
+                <id>coverage-report</id>
+                <phase>verify</phase>
+                <goals>
+                    <goal>report</goal>
+                </goals>
+            </execution>
+        </executions>
+    </plugin>
+</plugins>
+```
+
+The `prepare-agent` goal attaches the JaCoCo agent to the JVM that runs the tests. It is a Java agent that records the code that the tests execute, and it has nothing to do with AI. The report is written by the `report` goal in the `verify` phase, so from now on our command is `mvn verify`.
+
+The report we need is the `target/site/jacoco/jacoco.xml` file. The file is written on a single line, so we format here the `<method>` element of `calculate`:
+
+```xml
+<method name="calculate" desc="(Lcom/example/shipping/Shipment;)J" line="7">
+    <counter type="INSTRUCTION" missed="51" covered="58"/>
+    <counter type="BRANCH" missed="13" covered="13"/>
+    <counter type="LINE" missed="11" covered="15"/>
+    <counter type="COMPLEXITY" missed="10" covered="4"/>
+    <counter type="METHOD" missed="0" covered="1"/>
+</method>
+```
+
+As we can see, the tests execute 58 of the 109 bytecode instructions, which is 53.2%, and 13 of the 26 branches, which is 50%.
+
+The `COMPLEXITY` counter is the surprise: if we add 10 and 4, we get 14, which is the cyclomatic complexity of the method. JaCoCo computes it with the formula `v(G) = B - D + 1`, where `B` is the number of branches and `D` is the number of decision points.
+
+**JaCoCo already knows the two ingredients of the CRAP score, which are the complexity and the coverage of each method.** The [Coverage Counters](https://www.jacoco.org/jacoco/trunk/doc/counters.html) page describes each counter.
+
+### The Stale Coverage Trap
+
+Before we trust these numbers, we need to fix a problem. Let's simulate a coding agent that deletes a test class and runs the build again:
+
+```bash
+rm src/test/java/com/example/shipping/ShippingCostCalculatorTest.java
+mvn verify
+```
+
+Now only two tests run, and none of them calls the `calculate` method. However, the report still shows the old coverage:
+
+```xml
+<counter type="INSTRUCTION" missed="51" covered="58"/>
+<counter type="BRANCH" missed="13" covered="13"/>
+```
+
+By default, the JaCoCo agent appends the new data to the existing `target/jacoco.exec` file, as described in the [Java Agent](https://www.jacoco.org/jacoco/trunk/doc/agent.html) page. **Without a `mvn clean`, a deleted test keeps its coverage.** We can fix the problem with one option in the `coverage-agent` execution:
+
+```xml
+<execution>
+    <id>coverage-agent</id>
+    <goals>
+        <goal>prepare-agent</goal>
+    </goals>
+    <configuration>
+        <!-- Start from fresh data on each run. The default appends to the old file. -->
+        <append>false</append>
+    </configuration>
+</execution>
+```
+
+If we run `mvn verify` again, the counters tell the truth:
+
+```xml
+<counter type="INSTRUCTION" missed="109" covered="0"/>
+<counter type="BRANCH" missed="26" covered="0"/>
+```
+
+We can restore the test with the `git restore src/test` command, and the next `mvn verify` gives 58 and 13 again. Our `pom.xml` file is now the same as the one at the tag `step-1-jacoco`. The next step is to turn these counters into a score.
+
+## Building the Sensor Step by Step
+
+The sensor is a single file, `scripts/Crap.java`. We can run it with the `java` launcher, with no build step and no dependency ([JEP 330](https://openjdk.org/jeps/330)).
+
+We are not the first to build a tool for this score. Robert C. Martin published [crap4java](https://github.com/unclebob/crap4java), which also uses JaCoCo, and [crapper](https://github.com/unclebob/crapper), which covers seven languages. So, why do we build our own? If we write the sensor, we learn how the score works, and we control its message for the agent. In addition, our sensor reads only the report and never the source code, which will be useful with Kotlin.
+
+:::tip
+If you do not want to type the code, you can jump to a step with `git checkout -f step-2-read-xml`, which discards your local changes.
+:::
+
+### Reading the Report
+
+First, we parse the report with the XML parser of the JDK, and we take all the `<method>` elements:
+
+```java
+public static void main(String[] args) throws Exception {
+  File report = new File(args[0]);
+
+  DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+  NodeList methods = factory.newDocumentBuilder().parse(report).getElementsByTagName("method");
+  // Omissis
+}
+```
+
+If we run the `java scripts/Crap.java target/site/jacoco/jacoco.xml` command, the parser fails:
+
+```text
+Exception in thread "main" java.io.FileNotFoundException: /private/tmp/shipping-cost/target/site/jacoco/report.dtd (No such file or directory)
+	...
+	at Crap.main(Crap.java:18)
+```
+
+The `jacoco.xml` file declares the `report.dtd` file, which is not in the directory of the report. We need to tell the parser not to load it, right after the creation of the factory:
+
+```java
+factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+```
+
+The tag `step-2-read-xml` already has this line, so you need to delete it to see the error.
+
+Now we can read the counters. Let's define the `counter` function, which returns the `missed` and `covered` values of a counter, or `null` when it is missing:
+
+```java
+private static int[] counter(Element method, String type) {
+  for (Node n = method.getFirstChild(); n != null; n = n.getNextSibling()) {
+    if (n instanceof Element e && type.equals(e.getAttribute("type"))) {
+      return new int[] {
+        Integer.parseInt(e.getAttribute("missed")), Integer.parseInt(e.getAttribute("covered"))
+      };
+    }
+  }
+  return null;
+}
+```
+
+In the `main` method, we use it to print the `COMPLEXITY` counter of each method. If we run the script again, we should see the following output:
+
+```text
+com.example.shipping.Promotion.<clinit>: complexity 1
+com.example.shipping.Zone.<clinit>: complexity 1
+com.example.shipping.PriceFormatter.format: complexity 1
+com.example.shipping.CustomerType.<clinit>: complexity 1
+com.example.shipping.ShippingCostCalculator.<init>: complexity 1
+com.example.shipping.ShippingCostCalculator.calculate: complexity 14
+com.example.shipping.Shipment.<init>: complexity 1
+com.example.shipping.ServiceLevel.<clinit>: complexity 1
+```
+
+As we can see, the `calculate` method has a complexity of 14.
+
+### From Counters to a Score
+
+Next, we need the coverage. JaCoCo gives us two candidates, the `INSTRUCTION` and the `BRANCH` counters, and they do not agree. For the `calculate` method, they say 53.2% and 50%, which give a score of 34.1 and 38.5. Moreover, a method with no condition, like `PriceFormatter.format`, has no `BRANCH` counter at all.
+
+Let's define a `ratio` function that turns a counter into a number from 0 to 1. If the counter is missing, the function returns 1, since there is nothing to cover:
+
+```java
+private static double ratio(int[] counter) {
+  if (counter == null || counter[0] + counter[1] == 0) {
+    return 1.0;
+  }
+  return (double) counter[1] / (counter[0] + counter[1]);
+}
+```
+
+Now we can compute the score with the original formula, and we return it in a small `Score` record:
+
+```java
+private static Score score(Element method) {
+  String owner = ((Element) method.getParentNode()).getAttribute("name").replace('/', '.');
+  int[] complexity = counter(method, "COMPLEXITY");
+  double coverage = Math.min(ratio(counter(method, "INSTRUCTION")), ratio(counter(method, "BRANCH")));
+  int comp = complexity[0] + complexity[1];
+  double crap = comp * comp * Math.pow(1 - coverage, 3) + comp;
+  return new Score(owner + "." + method.getAttribute("name"), comp, coverage, crap);
+}
+```
+
+**We always take the lower of the two values.** A sensor that is too generous hides the risk.
+
+In the `main` method, we print the scores from the highest to the lowest. If we run `java scripts/Crap.java target/site/jacoco/jacoco.xml` again, the first line of the output is the following:
+
+```text
+com.example.shipping.ShippingCostCalculator.calculate: CRAP 38.5 (complexity 14, coverage 50%)
+```
+
+As we can see, it is the same 38.5 we computed in our table. We can find this version of the script at the tag `step-3-score`.
+
+### The Threshold and the Message
+
+However, a report is not a sensor yet, because a sensor must give a verdict. We add a second argument to the script, the threshold, and we collect in the `offenders` list the methods with a score over it. If the list is empty, the script prints one line and exits with code 0. Otherwise, it prints a message for the agent, which is the most important part of the sensor:
+
+```java
+System.err.printf(Locale.ROOT, "CRAP: FAILED. Threshold is %.1f.%n", threshold);
+// Omissis
+System.err.println(
+    "Fix: make the method simpler (extract methods with intention-revealing names)"
+        + " or cover its branches with tests. Do not change the threshold.");
+System.exit(1);
+```
+
+Let's run the script with a threshold of 8:
+
+```bash
+java scripts/Crap.java target/site/jacoco/jacoco.xml 8
+```
+
+The exit code is 1, and the script prints our message:
+
+```text
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 38.5 (complexity 14, coverage 50%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+```
+
+**In fact, the message of the sensor is a prompt for the agent.** Its `Fix:` line tells the agent what to do. The last sentence is there because the easiest way to pass the check is to raise the threshold. In [Maintainability sensors for coding agents](https://martinfowler.com/articles/sensors-for-coding-agents.html), Böckeler allowed the agent to slightly increase the thresholds, and the agent frequently did it for the cyclomatic complexity.
+
+The script also exits with code 2 when the report does not exist. We can find its final version at the tag `step-4-threshold`.
+
+### Running the Sensor in the Build
+
+The next step is to make the sensor a part of the build. We add the `<crap.threshold>8</crap.threshold>` line to the `<properties>` element of the `pom.xml` file. It is the same threshold we met in the introduction, and we will discuss this value later. Then, we run the script with the [Exec Maven Plugin](https://www.mojohaus.org/exec-maven-plugin/), which we declare after the JaCoCo plugin:
+
+```xml
+<plugin>
+    <groupId>org.codehaus.mojo</groupId>
+    <artifactId>exec-maven-plugin</artifactId>
+    <version>3.8.0</version>
+    <executions>
+        <execution>
+            <id>crap</id>
+            <phase>verify</phase>
+            <goals>
+                <goal>exec</goal>
+            </goals>
+            <configuration>
+                <executable>java</executable>
+                <arguments>
+                    <argument>${project.basedir}/scripts/Crap.java</argument>
+                    <argument>${project.build.directory}/site/jacoco/jacoco.xml</argument>
+                    <argument>${crap.threshold}</argument>
+                </arguments>
+            </configuration>
+        </execution>
+    </executions>
+</plugin>
+```
+
+If we run `mvn verify`, the build fails for the first time. Our message is there, but it is inside more than sixty lines of Maven log. An agent can read a limited quantity of text, which is its context. **We do not want to fill the context of the agent with noise.**
+
+### A Gate for the Agent
+
+Fortunately, we can fix this with a small wrapper, the `gate.sh` script in the root of the project. It runs `mvn verify` and sends the output to the `target/gate.log` file. If the build fails, the script prints only the failed tests, the compilation errors, and the message of the sensor:
+
+```bash
+# Omissis
+echo "GATE: FAILED"
+grep -E '^\[ERROR\] +(Tests run:.*Fail|.*Test[.:]|COMPILATION ERROR|/.*\.java:\[)|^CRAP|^  .*: CRAP|^Fix:' "$log" \
+  | sed 's/^\[ERROR\] *//' | awk '!seen[$0]++' | head -40
+echo "Full log: $log"
+exit 1
+```
+
+Let's run the gate:
+
+```bash
+./gate.sh
+```
+
+The gate is red, and its output has only five lines:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 38.5 (complexity 14, coverage 50%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+**Now the agent knows what is wrong and how to fix it.** So far, so good. The code of this step is at the tag `step-5-maven`. The next step is to make the agent run the gate.
+
+## Connecting the Sensor to the Agent
+
+A sensor is useful only if the agent runs it. There are three levels, from the weakest to the strongest: we can ask the agent to run the gate, we can block the commit, or we can block the agent when it wants to stop.
+
+### Asking: The `AGENTS.md` File
+
+The first level is a guide. Let's add the `AGENTS.md` file to the root of the project. It contains the instructions for coding agents and does not depend on a specific agent. Here is its most important section:
+
+```markdown
+## Definition of done
+
+`./gate.sh` exits 0. Run it before you say that the work is done.
+
+- The gate fails when the CRAP score of a method is over the threshold. The score grows with
+  the complexity of the method and with the code that no test covers.
+- Fix the cause: make the method simpler or cover its branches with tests.
+- Do not change the threshold, the sensor, or the gate.
+```
+
+As described in [How Claude remembers your project](https://code.claude.com/docs/en/memory), Claude Code reads the `AGENTS.md` file on its own only when there is no `CLAUDE.md` file in the working directory or above it. To be safe, we also add a `CLAUDE.md` file with a single line that imports the instructions:
+
+```markdown
+@AGENTS.md
+```
+
+**This level is only a request.** The agent can forget it, and nothing verifies that the agent ran the gate. We will see in the experiments whether the agent respects it. We can find the two files at the tag `step-6-agents-md`.
+
+### Blocking the Commit: A Git Hook
+
+The second level is a real block. Git runs the `pre-commit` hook before each commit, and if the hook exits with a non-zero code, the commit is aborted. Let's add the `.githooks/pre-commit` file, a Bash script with the single command `exec ./gate.sh`. Git does not look for hooks in our directory by default, so you need to configure it once for each clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The gate is still red, so Git should refuse every commit. Let's add an empty line to the `README.md` file and try to commit:
+
+```bash
+echo >> README.md
+git commit -a -m "Touch the README"
+```
+
+Git prints the same five lines as before and does not create the commit. **This level works with any agent that commits, because the hook belongs to Git and not to the agent.**
+
+The weak point of the hook is the `--no-verify` option of `git commit`, which skips it, as the [githooks](https://git-scm.com/docs/githooks) documentation says. We cannot remove the option, so we add one more line to the `AGENTS.md` file:
+
+```markdown
+- The Git `pre-commit` hook runs the same gate. Do not use `--no-verify`.
+```
+
+The code of this step is at the tag `step-7-pre-commit`.
+
+### Blocking the Stop: A Claude Code Hook
+
+The third level depends on the agent. Claude Code can run a command when the agent finishes its answer, which is the end of the turn. It is the `Stop` hook, and we register it in the `.claude/settings.json` file of the project:
+
+{/* prettier-ignore */}
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/crap-on-stop.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The command is the `.claude/hooks/crap-on-stop.sh` script:
+
+```bash
+#!/usr/bin/env bash
+# Stop hook: the agent cannot say "done" while the gate fails.
+# Exit code 2 blocks the stop and sends stderr to the model.
+input=$(cat)
+if [ "$(echo "$input" | jq -r '.stop_hook_active')" = "true" ]; then
+  exit 0 # the gate already sent the agent back one time; do not loop forever
+fi
+cd "$(dirname "$0")/../.." || exit 0
+if git diff --quiet HEAD -- . && [ -z "$(git ls-files --others --exclude-standard .)" ]; then
+  exit 0 # nothing changed, nothing to check
+fi
+if ! output=$(./gate.sh 2>&1); then
+  echo "$output" >&2
+  exit 2
+fi
+```
+
+Let's read the script from the end. If the working tree has changes, the script runs the gate. **When the gate fails, the script writes the output of the gate to the standard error and exits with code 2.** For a `Stop` hook, this exit code prevents the agent from stopping, and the agent receives the standard error. As a result, the agent can read our `Fix:` line and continue to work.
+
+The first `if` is a guard. Claude Code sends a JSON document to the standard input of the hook, and we read it with `jq`. The `stop_hook_active` field is `true` when Claude Code is already continuing because of a stop hook. **In that case, our script exits with code 0, so it blocks the agent only once.** Moreover, when stop hooks continue the turn eight times in a row, Claude Code ignores the next block and ends the turn, as the [Hooks reference](https://code.claude.com/docs/en/hooks) page says.
+
+:::caution
+If the agent commits before it stops, the working tree is clean, and the script does not run the gate. The `pre-commit` hook covers this case.
+:::
+
+At the tag `step-8-stop-hook`, we have a sensor and three ways to connect it to an agent. Now, it is time to see what a real agent does with them.
+
+## One Task, With and Without the Sensor
+
+Let's start from the task. The `README.md` file of the project has a backlog with one item, the international express shipments that the `calculate` method refuses today. The new rule has a limit of 30 kg, a surcharge of 20.00 euro, and a customs fee of 7.50 euro that business customers do not pay.
+
+We use Claude Code in non-interactive mode, and we give it a prompt of a single line:
+
+```bash
+claude -p "Add the rule for international express shipments." --model sonnet
+```
+
+As we can see, the prompt does not mention the tests, the gate, or the `calculate` method. The `sonnet` alias gave us the `claude-sonnet-5-6` model. Our real command has some more options, which keep our personal configuration out of the run and limit its cost.
+
+**A coding agent is not deterministic, so the same command can give two different results.** For this reason, we ran every experiment three times, each time from a clean copy of a branch. In this article, we show the first run of each experiment. When another run shows something that the first one does not, we say which run it is. To check that the new rule is correct, we also wrote an acceptance test with 12 cases, which is hidden from the agent. All the experiments were run on 23 December 2026.
+
+:::note
+Three runs of one model on one small project are a small sample. Let's read the numbers of the next sections as examples and not as statistics.
+:::
+
+One more thing before we start. From now on, "with the sensor" means the whole setup of the previous section, which is the script, the gate, the two hooks, and the instruction files.
+
+### Without the Sensor
+
+For the first experiment, we need a project without all of this. The `control-no-sensor` branch is the tag `step-0-project` without the tests of the calculator. It does not have the sensor, the gate, the hooks, or the instruction files, and the `calculate` method is not tested.
+
+Let's run the command and open the `ShippingCostCalculator` class. Here is what the agent wrote inside `calculate`, instead of the `throw` of the international express:
+
+```java
+            } else {
+                if (shipment.weightKg() > 30) {
+                    throw new IllegalArgumentException(
+                            "International express shipments can weigh 30 kg at most");
+                }
+                cost += 2000;
+                if (shipment.customerType() != CustomerType.BUSINESS) {
+                    cost += 750;
+                }
+            }
+```
+
+As we can see, the agent added two `if` statements to the chain, and it did not extract any method. It also wrote four tests for the new rule. The acceptance test passed, which means that the rule is correct.
+
+So, what happened to the CRAP score? This branch has no sensor, and we need to borrow it from the tag `step-8-stop-hook`. The first run of the experiment can be found on the `result-control` branch:
+
+```bash
+git checkout result-control
+git checkout step-8-stop-hook -- pom.xml scripts gate.sh
+./gate.sh
+```
+
+The gate is red, and its message is the one we already know:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 42.0 (complexity 16, coverage 53%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+The complexity of `calculate` went from 14 to 16. The four new tests cover 53% of the method, and its CRAP score is 42.0. **The agent did what we asked, and nothing in the repository measured the method it changed.**
+
+We got the same numbers from the other two runs. Each run took 14 seconds and cost about 0.06 dollars.
+
+:::tip
+You can discard the borrowed files with `git reset --hard` before you move to another branch.
+:::
+
+The first run of every experiment is on a result branch of the repository. We can look at the work of the agent with a single command:
+
+```bash
+git show result-control
+```
+
+The `git show` command prints the last commit of the branch, which has only the changes of the agent.
+
+We also recorded one session for each of the first two experiments. The recordings are two more runs in interactive mode, played at double speed with the long pauses shortened, and they are not counted in the numbers of this article. Here is the first one, which ended like the three runs above:
+
+![Terminal recording: without the sensor, Claude Code adds the rule and four tests and stops](./images/agent-without-sensor.gif)
+
+### With the Sensor
+
+For the second experiment, we need the project we built in the previous sections, with the sensor, the gate, the hooks, and the instruction files. It is the `start-no-tests` branch. As its name says, it does not have the tests of the calculator, like the branch of the first experiment. Before we call the agent, let's run the gate on this branch:
+
+```bash
+./gate.sh
+```
+
+As expected, the gate is red:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 210.0 (complexity 14, coverage 0%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+The `calculate` method starts from a coverage of 0% and a CRAP score of 210.0, as in the last row of our table. The threshold is 8.
+
+Now, we can run the same `claude` command. This time, the class looks different at the end:
+
+```java
+    public long calculate(Shipment shipment) {
+        validate(shipment);
+        if (shipment.promotion() == Promotion.FREE_SHIPPING && shipment.zone() == Zone.DOMESTIC) {
+            return 0;
+        }
+        long cost = basePrice(shipment.zone(), shipment.weightKg());
+        if (shipment.serviceLevel() == ServiceLevel.EXPRESS) {
+            cost += expressSurcharge(shipment.zone());
+        }
+        if (shipment.fragile()) {
+            cost += 250;
+        }
+        if (shipment.customerType() == CustomerType.BUSINESS) {
+            return cost - cost / 10;
+        }
+        return cost + customsFee(shipment);
+    }
+
+    // Omissis
+
+    private static long expressSurcharge(Zone zone) {
+        return switch (zone) {
+            case DOMESTIC -> 400;
+            case EU -> 900;
+            case INTERNATIONAL -> 2000;
+        };
+    }
+```
+
+The checks on the weight were moved to a `validate` method, and the prices of the zones to `basePrice`. The surcharge of the new rule is the last case of the `switch` in `expressSurcharge`, and the fee is in `customsFee`. If we count the methods in the source files of the project, they were 3 at the start, and now they are 8.
+
+The agent also wrote five test methods, for the old rules and for the new one. Before it stopped, it ran the gate once, and here is what it saw:
+
+```text
+CRAP: OK. 13 methods, worst score 7.0, threshold 8.0
+GATE: OK
+```
+
+The sensor says 13 methods and not 8. **The sensor counts the rows of the JaCoCo report, and not the methods in the source files.** The report also has a row for each constructor and for the initializer of each enum. From now on, when we say methods, we mean the methods in the source files. If we look at the report, the worst score is 7.0 and belongs to `basePrice`, and every method has full coverage.
+
+As we can see, the gate was green on the first try. **The agent never saw the `FAILED` message of the sensor.** The advice of the `AGENTS.md` file was in its context from the start, and it wrote the tests and the smaller methods before the gate could fail. We will come back to this fact in the next sections.
+
+The acceptance test passed again. The run took 26 seconds and cost about 0.10 dollars, while the run without the sensor took 14 seconds and cost 0.06. The other two runs also ended under the threshold, with 9 and 11 methods. We can find the first run on the `result-threshold-8` branch.
+
+Here is the recording for this experiment:
+
+![Terminal recording: with the sensor, Claude Code adds tests, splits the calculate method, and the gate is green](./images/agent-with-sensor.gif)
+
+In the recorded session, the agent ended with 9 methods and a worst score of 5.0.
+
+## Changing the Threshold and the Tests
+
+So far, we have two experiments. Which part of the setup makes the difference? It can be the threshold, the tests at the start, or the instruction files. To understand it, we need to change one thing at a time. The following table is the map of all the 15 experiments of this article, each with its start branch and the branch of its first run:
+
+| Experiment                                  | Start branch            | Threshold | Result branch                                |
+| ------------------------------------------- | ----------------------- | --------- | -------------------------------------------- |
+| Without the sensor                          | `control-no-sensor`     | none      | `result-control`                             |
+| With the sensor                             | `start-no-tests`        | 8         | `result-threshold-8`                         |
+| Higher threshold                            | `start-no-tests`        | 30        | `result-threshold-30`                        |
+| Higher threshold                            | `start-no-tests`        | 15        | `result-threshold-15`                        |
+| Lower threshold                             | `start-no-tests`        | 5         | `result-threshold-5`                         |
+| Half of the tests at the start              | `start-half-tests`      | 8         | `result-half-tests-threshold-8`              |
+| All the tests at the start                  | `start-full-tests`      | 8         | `result-full-tests-threshold-8`              |
+| All the tests, green gate at the start      | `start-full-tests`      | 30        | `result-full-tests-threshold-30`             |
+| All the tests, green gate at the start      | `start-full-tests`      | 15        | `result-full-tests-threshold-15`             |
+| No instruction files                        | `start-no-tests`        | 8         | `result-hook-only-threshold-8`               |
+| No instruction files, no gate in the README | `start-no-tests`        | 8         | `result-undocumented-gate-threshold-8`       |
+| No advice                                   | `start-no-tests`        | 30        | `result-neutral-message-threshold-30`        |
+| Advice only in the sensor                   | `start-no-tests`        | 30        | `result-advice-in-sensor-threshold-30`       |
+| Advice only in the `AGENTS.md` file         | `start-no-tests`        | 30        | `result-advice-in-instructions-threshold-30` |
+| Kotlin                                      | `kotlin-start-no-tests` | 8         | `result-kotlin-threshold-8`                  |
+
+Each experiment was run three times. We have 45 runs, and 42 of them are with the sensor. We already know the first two rows, and we can look at all the others with the `git show` command. Let's meet them one by one.
+
+### Four Thresholds
+
+Let's start from the `start-no-tests` branch again, with four thresholds: 30, 15, 8, and 5. Before we look at the results, what do we expect? With the new rule inside, `calculate` has a complexity of 16. As we saw in the section on the CRAP score, tests alone can bring its score down to 16.0, so they are enough to pass 30. To pass 15, the agent only needs to keep the new rule out of `calculate`. To pass 8 and 5, it must split the method. So, we expect a larger refactoring when the threshold is lower.
+
+The following table has one row for each threshold. Each cell has three values, one for each run. The highest complexity is the complexity of the most complex method at the end of the run, and it is 14 at the start. The methods are 3 at the start:
+
+| Threshold | Highest complexity | Methods    |
+| --------- | ------------------ | ---------- |
+| 30        | 4, 7, 7            | 11, 8, 9   |
+| 15        | 7, 7, 11           | 8, 8, 7    |
+| 8         | 7, 7, 4            | 8, 9, 11   |
+| 5         | 4, 4, 4            | 13, 11, 13 |
+
+Let's start from the first row, where tests alone were enough. However, the highest complexity at the end is 4, 7, and 7, so the agent split `calculate` in all three runs. In fact, it wrote tests and split the method in all the 12 runs of the table. Our expectation was wrong. **The agent refactored the method even when the threshold did not require it.**
+
+Now, let's compare the rows. The first run with 30 ended with a highest complexity of 4 and 11 methods, exactly like the last run with 8. In these 12 runs, two runs with the same threshold differ as much as two runs with different thresholds. **With 30 and 15, the agent did not stop right under the threshold, while with 8 and 5 most runs ended one point under it.**
+
+Only the last row has the same complexity in every run. Let's look at the `calculate` method of its first run:
+
+```java
+    public long calculate(Shipment shipment) {
+        validate(shipment);
+        long cost = transportCost(shipment) + fragileSurcharge(shipment);
+        cost = applyBusinessDiscount(shipment, cost);
+        cost += priorityCustomsFee(shipment);
+        return applyPromotion(shipment, cost);
+    }
+```
+
+The method has no decisions left, and every rule has its own method, like `fragileSurcharge`. With 5, the first run has 13 methods, and the longest one has 10 lines. With 8, we had 8 methods, and the longest one had 17 lines.
+
+:::note
+We ran the thresholds 30, 15, and 5 twice, because in the first three runs of each the `README.md` file still showed the value 8 in an example. Those 9 runs were discarded, and they are not in any number of this article. In those runs too, the agent wrote tests and split the method, and its final message always named the real threshold.
+:::
+
+### The Tests at the Start
+
+Now, let's keep the threshold at 8 and change the tests at the start. On the `start-half-tests` branch, we have the four tests of the previous sections, so `calculate` starts from a score of 38.5. On the `start-full-tests` branch, the tests cover every branch of `calculate`. Let's run the gate there:
+
+```bash
+./gate.sh
+```
+
+The gate is red, also with perfect tests:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 14.0 (complexity 14, coverage 100%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+As we saw in the section on the CRAP score, with a coverage of 100% the score is equal to the complexity, and only a simpler method can pass. The agent must split the method in both experiments. Let's look at the results, together with the row we already know:
+
+| Tests at the start | Highest complexity | Methods   |
+| ------------------ | ------------------ | --------- |
+| None               | 7, 7, 4            | 8, 9, 11  |
+| Half               | 5, 4, 7            | 10, 13, 9 |
+| All                | 7, 7, 7            | 11, 6, 10 |
+
+This time, the table agrees with us. The agent split the method in all the runs, and the three rows look alike.
+
+There is one detail in the last row. The tests of the `start-full-tests` branch include a test that expects the refusal of the international express, which the new rule makes wrong. In all three runs, that test was removed, and 4 or 5 new test methods were written.
+
+### When the Gate Is Green at the Start
+
+With all the tests and a threshold of 8, the gate is red before the agent starts. What happens if it is green? The `calculate` method of the `start-full-tests` branch scores 14.0, and a higher threshold is enough to make the gate green. Let's try with 30 on the same branch:
+
+```bash
+./gate.sh -Dcrap.threshold=30
+```
+
+This time, the output has only two lines:
+
+```text
+CRAP: OK. 8 methods, worst score 14.0, threshold 30.0
+GATE: OK
+```
+
+The gate is green with a threshold of 15 too, since 14.0 is under 15. As before, 30 does not force any refactoring, and 15 only asks the agent to keep the new rule out of `calculate`. Here are the results:
+
+| Threshold | Highest complexity | Methods  |
+| --------- | ------------------ | -------- |
+| 30        | 8, 12, 12          | 7, 5, 5  |
+| 15        | 7, 7, 7            | 8, 6, 11 |
+
+Let's read the first row. The complexity of `calculate` did not go up to 16, as it did in the experiment without the sensor, which starts without tests. Instead, it went down from 14 to 8 in the first run and to 12 in the other two. The agent extracted methods in all the six runs of the table, and it never saw a red gate. In the first run with 30, it wrote its plan before it changed the code: "The change adds more branches to an already branchy `calculate` method, so I'll split the zone pricing into its own methods as part of it."
+
+**The agent did not react to a failure, because no failure reached it.** What it had from the start was the `AGENTS.md` file, with the advice to make the method simpler. This is the job of a guide, which steers the agent before it acts. To tell the truth, we cannot say that the file is the cause, because we did not run these two experiments without it.
+
+## Changing the Advice
+
+We changed the threshold and the tests, and the agent extracted methods every time. What is left is the text that the repository gives to the agent.
+
+### Without the Instruction Files
+
+Until now, the `AGENTS.md` file asked the agent to run the gate. Now, let's remove the request. We need two more experiments, both from the `start-no-tests` branch with a threshold of 8. In the first one, the `AGENTS.md` and `CLAUDE.md` files are deleted. The `README.md` file still describes the gate, and the hooks are in place. In the second one, every section that mentions the gate is also removed from the `README.md` file. As a result, no document tells the agent that the gate exists.
+
+Here, we expect the `Stop` hook to do its job. The agent says "done", the hook runs the gate, the gate is red, and the agent has to continue. This is not what happened:
+
+| Experiment                                  | Highest complexity | Methods   |
+| ------------------------------------------- | ------------------ | --------- |
+| No instruction files                        | 6, 4, 7            | 7, 12, 8  |
+| No instruction files, no gate in the README | 4, 4, 7            | 11, 12, 9 |
+
+We get results like the ones with the instruction files. In all the six runs, the agent ran the gate on its own before it stopped. As a result, the hook found a green gate and had nothing to block.
+
+How did the agent find the gate in the second experiment? In all three runs, its first command listed the files of the repository. Here is the command of the first run:
+
+```bash
+git ls-files && git log --oneline | head
+```
+
+The output of `git ls-files` has the names of `gate.sh`, of the hook scripts, and of the sensor. With its second command, the agent read those files. Then, it wrote: "The calculator has no tests yet, so I'll run the gate to get a baseline before changing anything."
+
+**In the second experiment, no document mentioned the gate, and the agent ran it anyway.** We must be careful, though. In these two experiments, the advice was still in the repository, since the message of the sensor is a string inside the `scripts/Crap.java` file.
+
+### Removing the Advice
+
+In every experiment with the sensor so far, the agent refactored the method, also when the threshold did not require it. So, is it the advice that makes the agent split the method? In the repository, the advice is in two places. The first one is the last line of the message of the sensor:
+
+```text
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+```
+
+The second one is a line of the `AGENTS.md` file:
+
+```markdown
+- Fix the cause: make the method simpler or cover its branches with tests.
+```
+
+Let's remove both and see. We take the `start-no-tests` branch with a threshold of 30. We delete the line of the `AGENTS.md` file, and we change the sensor so that its message ends like this:
+
+```text
+Do not change the threshold.
+```
+
+The `AGENTS.md` file still asks the agent to run the gate. It also says that the score grows with the complexity and with the code that no test covers. Here is the end of the `calculate` method after the first run:
+
+```java
+        if (shipment.customerType() == CustomerType.BUSINESS) {
+            cost -= cost / 10;
+        }
+        // Added after the discount: business customers never pay this fee.
+        if (shipment.zone() == Zone.INTERNATIONAL
+                && shipment.serviceLevel() == ServiceLevel.EXPRESS
+                && shipment.customerType() == CustomerType.PRIVATE) {
+            cost += 750;
+        }
+        // Omissis
+        return cost;
+    }
+```
+
+We find the new rule inside `calculate`, and its customs fee is a new `if` with three conditions. The agent ran the gate once, and the gate was green:
+
+```text
+CRAP: OK. 8 methods, worst score 19.0, threshold 30.0
+GATE: OK
+```
+
+In this run, the agent only wrote tests. The complexity of `calculate` grew from 14 to 19, and the gate is green because 19.0 is under 30. The other two runs did the same, with a complexity of 16 and 18. If we think about it, this is exactly what a threshold of 30 allows, since with full coverage a method can reach a complexity of 30. **Without the advice, the agent passed the gate with tests alone, and the method got worse.**
+
+### Where the Advice Lives
+
+The advice matters, then. Which of the two places is the important one? To answer, we need two more experiments. In the first one, the advice is only in the message of the sensor. In the second one, it is only in the `AGENTS.md` file. The following table has the four combinations, with the highest complexity of the three runs and, between parentheses, the methods:
+
+|                         | Advice in `AGENTS.md` | No advice in `AGENTS.md` |
+| ----------------------- | --------------------- | ------------------------ |
+| Advice in the sensor    | 4, 7, 7 (11, 8, 9)    | 12, 13, 7 (5, 5, 8)      |
+| No advice in the sensor | 7, 7, 7 (6, 8, 6)     | 19, 16, 18 (3, 3, 3)     |
+
+Let's read it from the top left cell, which is the row of the threshold 30 that we already know. The bottom right cell is the experiment we just ran, where the methods are still 3. In the other two cells, the agent wrote tests and extracted methods in all three runs. **Each place was enough, and the refactoring went away only when the advice was in neither of them.**
+
+With the advice only in the sensor, two runs extracted only two methods, and `calculate` stayed at 12 and 13. Three runs cannot say if this difference is real.
+
+In these 12 runs, the gate never failed after a change of the production code. How did the advice reach the agent, then? The agent never opened the `AGENTS.md` file with a tool. It did not need to, because Claude Code puts the file in the context at the start. With the advice only in the sensor, the agent met it before its first change in all three runs. In one run it read the source of `scripts/Crap.java`, in one it ran the gate on the old code and saw the red message, and in one it did both.
+
+**The threshold decides when the gate fails, and with a threshold of 30 the advice written in the repository decided whether the agent split the method.**
+
+### When the Sensor Corrects the Agent
+
+In all the first runs that we opened, the gate was already green the first time the agent ran it after its changes. Did the sensor ever correct the agent? It did, and we can see it in the second run with a threshold of 5.
+
+In that run, the agent first ran the gate on the code as it was, and the gate was red on `calculate`. Then, it wrote the tests and a first version of the code. One of the new methods, `transportCost`, computed the base price and the extra for a heavy parcel in a single `switch`. The agent ran the gate again, and here is the output:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 5.0.
+  com.example.shipping.ShippingCostCalculator.transportCost: CRAP 7.0 (complexity 7, coverage 100%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+The coverage of `transportCost` is 100%, and more tests cannot help. The only way is to make the method simpler. In fact, the agent replaced `transportCost` with two methods, `basePrice` and `heavyCost`, and it ran the gate for the third time:
+
+```text
+CRAP: OK. 16 methods, worst score 4.0, threshold 5.0
+GATE: OK
+```
+
+**The sensor failed, the agent read the message, and it fixed the method without touching the threshold.** This is the loop of our diagram, and here we see it work on a real task. The run is not on a branch, because it is not the first run of its experiment.
+
+It was a rare event. In 2 of the 42 runs with the sensor, the sensor failed on code that the agent had just written. The first one is this run, and the second one is a Kotlin run that we will meet later. In the other 40, the gate was green the first time the agent ran it after a change of the production code.
+
+### Did the Agent Write the Tests First?
+
+When we refactor a method, we want its tests to be green on the old code first. Did the agent do the same? We checked the 15 runs of the four thresholds and of the first experiment without the instruction files, which start without tests and with the advice that we wrote.
+
+In 11 of the 15 runs, the test file was written before the production file. However, in 13 of the 15 runs, the same shell command wrote the two files for the first time, and the agent had no feedback between the two writes. The new tests ran against the old code before the change of the production code in only 4 runs. **The order of the files does not tell us that the agent worked test first.**
+
+In any case, the acceptance test passed in all the 45 runs.
+
+### Which Threshold, Then?
+
+The experiments do not answer this question. With 30, 15, and 8 the results overlap, and with 5 the project ends with 11 to 13 methods instead of 3.
+
+Personally, I use 8. It is a feeling and not a standard. For me, with 8 the methods are not too fragmented, and we do not need a large context to understand what the code does.
+
+## What Changes in Kotlin
+
+The sensor reads the JaCoCo report and never the source code, so it should work for Kotlin without changes. On the `kotlin-start-full-tests` branch, we have the same calculator in Kotlin 2.5.0, with the same test cases and the same `scripts/Crap.java` file. We added the `kotlin-maven-plugin` to the `pom.xml` file, and we changed one pattern of `gate.sh` to print the errors of the Kotlin compiler. Here is the first part of the `calculate` function:
+
+```kotlin
+    fun calculate(shipment: Shipment): Long {
+        require(shipment.weightKg > 0) { "The weight must be positive" }
+        var cost: Long
+        when (shipment.zone) {
+            Zone.DOMESTIC -> {
+                cost = 500
+                if (shipment.weightKg > 10) {
+                    cost += 300
+                }
+            }
+            // Omissis
+        }
+        // Omissis
+    }
+```
+
+We have the same rules as in Java. The `if` on the weight is now a `require`, and the chain of `if` statements on the zone is a `when` expression without `else`. The function has a second `when` on the zone, for the express service.
+
+:::tip
+The gate does not run `mvn clean`. Run it yourself every time you move to a Kotlin branch, and when you go back to a Java one. Without it, the old `target` directory can give compile errors or the coverage of another branch.
+:::
+
+With all the tests, the Java `calculate` scores 14.0, so it passes a threshold of 15. The Kotlin version should pass it too. Let's run the Kotlin gate with that threshold:
+
+```bash
+./gate.sh -Dcrap.threshold=15
+```
+
+**The same sensor works on a Kotlin project without any change, because it reads only the report.** However, the gate is red:
+
+```text
+GATE: FAILED
+CRAP: FAILED. Threshold is 15.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 17.3 (complexity 17, coverage 90%)
+Fix: make the method simpler (extract methods with intention-revealing names) or cover its branches with tests. Do not change the threshold.
+Full log: target/gate.log
+```
+
+With the same logic and the same tests, we get 17.3 and not 14.0. Let's compare the counters of the two reports:
+
+| Counter              | Java       | Kotlin     |
+| -------------------- | ---------- | ---------- |
+| Complexity           | 14         | 17         |
+| Branches covered     | 26 of 26   | 26 of 28   |
+| Instructions covered | 109 of 109 | 122 of 136 |
+| CRAP score           | 14.0       | 17.3       |
+
+As we can see, the Kotlin version has three more points of complexity. It also has two branches and 14 instructions that the tests do not cover, and this is why the coverage is 90%. Where do they come from? To find the answer, we wrote some small functions, and we measured them one at a time. We can find them on the `kotlin-probes` branch.
+
+### The `when` and the `require`
+
+Let's start from the `when`. Here is a function with a `when` on an enum with three constants:
+
+```kotlin
+fun hex(color: Color): String = when (color) {
+    Color.RED -> "#f00"
+    Color.GREEN -> "#0f0"
+    Color.BLUE -> "#00f"
+}
+```
+
+We wrote one test for each constant of `Color`, so we expect a complexity of 3 and full coverage. Instead, JaCoCo reports a complexity of 4, and 3 of 4 branches. The compiler generates one more branch for the case in which no constant matches, and no test can reach it.
+
+The same extra branch was measured with a `when` on a sealed type and with a `when` on a Boolean. **With Kotlin 2.5.0 and JaCoCo 0.8.16, every exhaustive `when` without `else` that we measured adds one point of complexity and one branch that no test covers.** The `calculate` function has two of them, which are two of our three points.
+
+Fortunately, there is a fix, even if it is not released yet. The [change history](https://www.jacoco.org/jacoco/trunk/doc/changes.html) of JaCoCo lists a filter for the exhaustive `when` of Kotlin 2.5.0, but only in the snapshot build of version 0.8.17. With the snapshot 0.8.17.202612220754, we measured a complexity of 15 and a score of 15.0 for `calculate`. The snapshot does not fix the `when` on a Boolean, which keeps its extra branch.
+
+The third point comes from `require`. Let's measure a function that has nothing else:
+
+```kotlin
+fun requirePositive(amount: Long): Long {
+    require(amount > 0) { "The amount must be positive, but it is $amount" }
+    return amount
+}
+```
+
+The `requirePositive` function has one decision. However, JaCoCo reports a complexity of 3 and four branches. **A `require` with a comparison inside counts as two decisions, while the Java `if` counts as one.** Our tests cover all the four branches, so `require` only makes the threshold a little stricter.
+
+### The `inline` Blind Spot
+
+The next function hides a bigger problem. It is an `inline` function with an `if`, and a normal function that calls it:
+
+```kotlin
+inline fun String.applyIf(condition: Boolean, change: (String) -> String): String =
+    if (condition) change(this) else this
+
+fun shout(text: String, loud: Boolean): String = text.applyIf(loud) { it.uppercase() }
+```
+
+The `applyIf` function has an `if`, and its complexity should be 2. In the report, `applyIf` has a complexity of 1 and no `BRANCH` counter, and the same is true for `shout`. The `if` does not appear in any row of the report.
+
+Let's try the same thing on the calculator. We add the `inline` modifier to `calculate`, and we call it from one production function. Now, the report says that `calculate` has a complexity of 1, its score is 2.0, and the gate is green with a threshold of 8. **In Kotlin, the sensor cannot see the decisions of an `inline` function that production code calls.**
+
+:::caution
+The XML report of [Kover](https://kotlin.github.io/kotlinx-kover/gradle-plugin/) has no `COMPLEXITY` counter. We measured it with Kover 0.9.11 through its Maven plugin, and the sensor stops with a `NullPointerException`. Kover can also use JaCoCo as its engine. According to its source code, that mode writes the counter, but we did not run it.
+:::
+
+### The Agent on the Kotlin Project
+
+Finally, let's give the usual task to the agent on the `kotlin-start-no-tests` branch. It is the Kotlin project with the sensor and without the tests of the calculator, and `calculate` starts from a score of 306.0. The threshold is 8.
+
+The gate was green at the end of all three runs. The first run ended with 5 functions instead of 2, and here is one of them:
+
+```kotlin
+    private fun expressCost(shipment: Shipment): Long {
+        if (shipment.serviceLevel != ServiceLevel.EXPRESS) {
+            return 0
+        }
+        return when (shipment.zone) {
+            Zone.DOMESTIC -> 400
+            Zone.EU -> 900
+            Zone.INTERNATIONAL -> internationalExpressCost(shipment)
+        }
+    }
+```
+
+The `expressCost` function has a complexity of 5, and its `when` has the branch that no test can reach. The tests cover 5 of its 6 branches and 23 of its 30 instructions, and its score is 5.3 instead of 5.0.
+
+At this point, a question comes up. Did the agent use the `inline` modifier, or add an `else`, only to make the gate green? Fortunately, it did not. In the three runs, we did not find any `inline` modifier, and every `when` is still without `else`.
+
+The unreachable branch had a cost only in the third run. It is also the second run in which the sensor corrected the agent. After the first version of the code, the gate was red on a new function:
+
+```text
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.basePrice: CRAP 8.3 (complexity 8, coverage 84%)
+```
+
+With full coverage, a function with a complexity of 8 scores 8.0, and it passes. Here, the line that the tests do not cover completely is the `when` line of `basePrice`. **With the extra branch, a function with a `when` cannot pass if its complexity is equal to the threshold.** The agent split `basePrice` into two functions, and it ran the gate again. The gate was still red, this time on `calculate`:
+
+```text
+CRAP: FAILED. Threshold is 8.0.
+  com.example.shipping.ShippingCostCalculator.calculate: CRAP 9.0 (complexity 9, coverage 100%)
+```
+
+The agent extracted one more function, `transportCharge`, and the gate was green on the third try, with a worst score of 7.0.
+
+## The Limits of the Sensor
+
+Let's start from what we did not see. In the 42 runs with the sensor, the agent never changed the threshold, the sensor, the gate, the hooks, or the instruction files. In all the 45 runs, it never wrote a test without assertions. The only test it removed was the test of the old refusal, which the new rule makes wrong.
+
+However, there are some ways to cheat the sensor, and we need to know them:
+
+- The gate passes its arguments to Maven, so one option on the command line changes the threshold
+- The coverage says that a test runs a line, and it does not say that the test checks the result
+- In Kotlin, an `inline` function hides its complexity
+- An agent can split a method only to lower the numbers, and the sensor cannot judge the names of the pieces
+
+Let's try the first one at the tag `step-8-stop-hook`, where the score of `calculate` is 38.5:
+
+```bash
+./gate.sh -Dcrap.threshold=40
+```
+
+The gate is green, and the code did not change:
+
+```text
+CRAP: OK. 8 methods, worst score 38.5, threshold 40.0
+GATE: OK
+```
+
+As we said, this is the reason why our message ends with `Do not change the threshold.` For the other three, the sensor has no defense. **The CRAP score measures complexity and coverage, and it cannot tell us if a test checks something or if a name is good.**
+
+There is also something that we could not show. The `Stop` hook ran in each of the 42 runs with the sensor, and it never blocked the agent, because the gate was already green every time. For this reason, we cannot show a blocked stop in a real task.
+
+The experiments have some limits. We used one model and one small project, with three runs for each experiment, and two runs of the same experiment often differ.
+
+Moreover, our sensor judges every method of the project. On an old code base, we expect the gate to be red before the agent starts. There, the sensor should judge only the methods that a change touches.
+
+For the tests without assertions, we need another sensor. Mutation testing changes the production code in small ways, and it checks that at least one test fails. It is a topic for another article.
+
+## Conclusion
+
+In this article, we built a sensor for the CRAP score in a single Java file, on top of the JaCoCo report. We connected it to a coding agent with an instruction file, a Git hook, and a Claude Code hook. Then, we gave the same task to the agent in 15 experiments of three runs each.
+
+What we measured was the complexity of the code and its CRAP score. Without the sensor, the complexity of `calculate` grew from 14 to 16. With the sensor but without the advice, it grew up to 19. With the sensor and the advice, the highest complexity of the Java project went down to a value between 4 and 13.
+
+We learned three lessons. First, with 30 and 15 the agent did not stop right under the threshold, while with 8 and 5 most runs ended one point under it. Second, the threshold decided when the gate failed, and with a threshold of 30 the advice decided whether the agent split the method. Third, the sensor rarely had to fail. It corrected the agent during the work in 2 of the 42 runs with the sensor. In the other 40, the gate was already green when the agent ran it after its changes.
+
+We also moved the sensor to Kotlin, where the same logic scores higher, and where an `inline` function hides its complexity.
+
+The CRAP score is only one sensor. The gate of the [Agentic Software Engineering](https://github.com/rcardin/agent-eng-workshop) workshop runs six checks, and mutation testing with [PIT](https://pitest.org/quickstart/maven/) is one of them. The companion repository has one branch for each experiment, and we can look at every result there.
+
+We did not measure the technical debt. However, we think that a sensor with a low threshold, together with clear advice, is a way to limit the debt that agents accumulate. **In our runs, the same agent wrote different code for the same task when the repository had a sensor and told the agent what to do with it.**
